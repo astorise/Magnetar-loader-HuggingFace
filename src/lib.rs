@@ -32,6 +32,7 @@ mod mapping;
 mod naming;
 pub mod nemotron_profile;
 pub mod nemotron_weights;
+pub mod olala_mamba_weights;
 mod tokenizer;
 mod weight_layout;
 mod weights;
