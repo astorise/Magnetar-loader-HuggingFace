@@ -1,0 +1,76 @@
+{
+  "model.layers.4.mixer.c_q.weight": {
+    "shape": [
+      1536,
+      6144
+    ],
+    "sha256": "31435afcc676994057aefe088e76a55dc0c6f5ae0d7b001e5c95dbfabd8f6347"
+  },
+  "model.layers.4.mixer.W_A_k.weight": {
+    "shape": [
+      1536,
+      48
+    ],
+    "sha256": "de68a66eaafa6b628eb2dd3417ba53d00935a2d5f45f64d94c9219241883606b"
+  },
+  "model.layers.4.mixer.W_B_k.weight": {
+    "shape": [
+      1536,
+      512
+    ],
+    "sha256": "97139a1de749781c05788469ed68829af96d39a30031e7b052f1db29c9164d34"
+  },
+  "model.layers.4.mixer.W_A_v.weight": {
+    "shape": [
+      1536,
+      48
+    ],
+    "sha256": "57a1e491a3a0ae31be956378a5e939a0425a5c746644194db245416f61a74311"
+  },
+  "model.layers.4.mixer.W_B_v.weight": {
+    "shape": [
+      1536,
+      512
+    ],
+    "sha256": "bbe23e2fbfdf1bca1e207fe11347964bcfb1f4b10ac7ed0e9cc9f70b0cdbc296"
+  },
+  "model.layers.4.mixer.shift_proj_k.weight": {
+    "shape": [
+      1536,
+      12
+    ],
+    "sha256": "ce0d24862fb2521a8789dccc1aa0fb58e6c325f6aba039e41b482d477b9e64e6"
+  },
+  "model.layers.4.mixer.shift_proj_v.weight": {
+    "shape": [
+      1536,
+      12
+    ],
+    "sha256": "421ef820e38ec91707c0ddb01d8501ebec8b7f129375b4b0e4852b5dd4c07924"
+  },
+  "model.layers.4.mixer.lambda_proj.weight": {
+    "shape": [
+      1536,
+      12
+    ],
+    "sha256": "732c619d396b7ce6206eff9b46d33fb408abc870b2987a1a69e64b8b119008ba"
+  },
+  "model.layers.4.mixer.q_norm.norm.weight": {
+    "shape": [
+      128
+    ],
+    "sha256": "734d014e732d5125d916b417ae52051143b354af4b17b4e13bc01c354a5960ad"
+  },
+  "model.layers.4.mixer.k_norm.norm.weight": {
+    "shape": [
+      128
+    ],
+    "sha256": "4d9bb16034776717cdce362c3e910a13b6f25d08d0811182ed1610b357da5c54"
+  },
+  "model.layers.4.mixer.softmax_scaler": {
+    "shape": [
+      48
+    ],
+    "sha256": "589d98523668c2226beea57b4e69d073b8bd88d686672a32b1798d07c03366eb"
+  }
+}
