@@ -8,9 +8,11 @@
 use crate::olala_mamba_weights::{LAYOUT, invalid, require_pinned_mini_config};
 use magnetar_runtime::model::{ModelDType, ModelTensorMetadata};
 use magnetar_runtime::production_model_ingestion::{
-    ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
+    MappedPayload, ProductionArtifactPayloadSource, ProductionIngestionError,
+    ProductionPayloadRange,
 };
 use magnetar_runtime::tensor::HostTensor;
+use std::sync::Arc;
 
 const MAX_MATERIALIZED_ELEMENTS: u64 = 67_108_864;
 const HIDDEN: u64 = 1536;
@@ -140,6 +142,110 @@ impl OlalaBlockWeightPlan {
         }
         HostTensor::new(self.operator_shape.clone(), values)
             .map_err(|error| invalid(format!("invalid Olala block tensor: {error}")))
+    }
+
+    /// Map a routed-expert tensor once for bounded per-expert reads. A source
+    /// that cannot map the range is rejected, with no full-tensor fallback.
+    /// The caller must authenticate the source and keep it immutable, as
+    /// required by the mapped payload contract.
+    pub fn map_experts<S: ProductionArtifactPayloadSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Result<OlalaMappedExperts, ProductionIngestionError> {
+        let (experts, rows, cols) = match (self.transform, self.checkpoint_shape.as_slice()) {
+            (
+                OlalaBlockWeightTransform::PackExpertInput
+                | OlalaBlockWeightTransform::PackExpertOutput,
+                [experts, rows, cols],
+            ) if experts
+                .checked_mul(*rows)
+                .is_some_and(|packed| self.operator_shape == [*cols, packed]) =>
+            {
+                (*experts, *rows, *cols)
+            }
+            _ => {
+                return Err(ProductionIngestionError::UnsupportedFormat {
+                    reason: "Olala tensor is not a packed routed-expert weight".into(),
+                });
+            }
+        };
+        if self.dtype != ModelDType::Bf16 {
+            return Err(invalid("unsupported Olala expert storage dtype"));
+        }
+        let count = rows
+            .checked_mul(cols)
+            .filter(|&count| count > 0 && count <= MAX_MATERIALIZED_ELEMENTS)
+            .ok_or_else(|| invalid("invalid Olala expert dimensions"))?;
+        let length = count
+            .checked_mul(2)
+            .ok_or_else(|| invalid("Olala expert byte length overflow"))?;
+        if length.checked_mul(experts) != Some(self.range.length) {
+            return Err(invalid("invalid Olala expert tensor range"));
+        }
+        let mapped = source.map_payload(&self.range)?.ok_or_else(|| {
+            ProductionIngestionError::UnsupportedFormat {
+                reason: "Olala expert source cannot map the validated tensor range".into(),
+            }
+        })?;
+        if mapped.len() != self.range.length {
+            return Err(ProductionIngestionError::PayloadOutOfBounds {
+                identity: self.range.identity.clone(),
+            });
+        }
+        Ok(OlalaMappedExperts {
+            mapped,
+            identity: self.range.identity.clone(),
+            experts,
+            rows,
+            cols,
+            count: usize::try_from(count).map_err(|_| invalid("Olala expert is too large"))?,
+            length: usize::try_from(length).map_err(|_| invalid("Olala expert is too large"))?,
+        })
+    }
+}
+
+/// A mapped expert tensor, reusable across multiple bounded expert reads.
+#[derive(Clone, Debug)]
+pub struct OlalaMappedExperts {
+    mapped: Arc<dyn MappedPayload>,
+    identity: String,
+    experts: u64,
+    rows: u64,
+    cols: u64,
+    count: usize,
+    length: usize,
+}
+
+impl OlalaMappedExperts {
+    /// Read and transpose one expert into `[input, output]`. This is a
+    /// single-expert matrix, not the packed full-graph weight.
+    pub fn read_f32(&self, expert: u64) -> Result<HostTensor, ProductionIngestionError> {
+        if expert >= self.experts {
+            return Err(ProductionIngestionError::PayloadOutOfBounds {
+                identity: self.identity.clone(),
+            });
+        }
+        let length =
+            u64::try_from(self.length).map_err(|_| invalid("Olala expert is too large"))?;
+        let offset = expert
+            .checked_mul(length)
+            .ok_or_else(|| invalid("Olala expert offset overflow"))?;
+        let rows_usize =
+            usize::try_from(self.rows).map_err(|_| invalid("Olala expert row overflow"))?;
+        let cols_usize =
+            usize::try_from(self.cols).map_err(|_| invalid("Olala expert column overflow"))?;
+        let mut bytes = vec![0_u8; self.length];
+        self.mapped.read_at(offset, &mut bytes)?;
+        let mut values = vec![0.0_f32; self.count];
+        for (index, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+            let value = f32::from_bits(u32::from(u16::from_le_bytes([chunk[0], chunk[1]])) << 16);
+            if !value.is_finite() {
+                return Err(invalid("Olala expert tensor contains a non-finite value"));
+            }
+            values[(index % cols_usize) * rows_usize + index / cols_usize] = value;
+        }
+        HostTensor::new([self.cols, self.rows], values)
+            .map_err(|error| invalid(format!("invalid Olala expert tensor: {error}")))
     }
 }
 
