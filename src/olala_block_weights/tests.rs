@@ -226,6 +226,55 @@ fn reads_real_geodesic_scalars_and_rejects_bad_payloads() {
 }
 
 #[test]
+fn loaded_real_geodesic_scalars_match_the_upstream_cpu_reference() {
+    let tensors = inventory();
+    let plans = plan_pinned_mini_block_weights(CONFIG, &tensors, 0).unwrap();
+    let bytes = include_bytes!("../../testdata/olala-mini/layer0-geodesic.bin");
+    assert_eq!(
+        ModelDigest::sha256(bytes).value,
+        "sha256:b14815a9aad6ed3d1a74a05e4a717eb8a40c9daa24c77078d7f3ec125706d75e"
+    );
+    let scalar = |name: &str| {
+        let plan = plans
+            .iter()
+            .find(|plan| plan.logical_name() == format!("layers.0.{name}"))
+            .unwrap();
+        let start = plan.payload_range().offset as usize;
+        plan.read_f32(&Bytes {
+            range: plan.range.clone(),
+            bytes: bytes[start..start + 4].to_vec(),
+        })
+        .unwrap()
+    };
+    let residual = HostTensor::new([1, 4], vec![1.0, -2.0, 0.5, 4.0]).unwrap();
+    let branch = HostTensor::new([1, 4], vec![0.7, 1.2, -1.0, 0.3]).unwrap();
+    // Generated independently by the pinned upstream OlalaGeodesicNorm class.
+    for (name, expected) in [
+        (
+            "geodesic_mixer",
+            [2.119_403_8, 0.676_431_3, -1.492_441_4, 3.751_424_6],
+        ),
+        (
+            "geodesic_mlp",
+            [1.769_033_2, -0.515_297_3, -0.684_998_15, 4.169_624_3],
+        ),
+    ] {
+        let scale = scalar(&format!("{name}.scale"));
+        let bias = scalar(&format!("{name}.bias"));
+        let output = magnetar_runtime::operator_semantics::geodesic_residual(
+            &residual, &branch, &scale, &bias, 0,
+        )
+        .unwrap();
+        for (&actual, &reference) in output.data.iter().zip(&expected) {
+            assert!(
+                (actual - reference).abs() <= 1e-6,
+                "{name}: {actual} != {reference}"
+            );
+        }
+    }
+}
+
+#[test]
 fn oversized_weights_are_rejected_before_source_read() {
     struct NeverRead;
     impl ProductionArtifactPayloadSource for NeverRead {
