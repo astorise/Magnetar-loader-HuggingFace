@@ -18,6 +18,20 @@ fn inventory() -> Vec<ModelTensorMetadata> {
 #[test]
 fn plans_every_pinned_attention_layer_against_the_checkpoint_header() {
     let tensors = inventory();
+    // Weight-edge order used by the Olala Component's attention graph.
+    let graph_weights = [
+        "query",
+        "a_key",
+        "b_key",
+        "a_value",
+        "b_value",
+        "shift_key",
+        "shift_value",
+        "lambda",
+        "q_norm",
+        "k_norm",
+        "softmax_scaler",
+    ];
     let mut count = 0;
     for (layer, &kind) in LAYOUT.iter().enumerate() {
         if kind != b'V' {
@@ -26,7 +40,11 @@ fn plans_every_pinned_attention_layer_against_the_checkpoint_header() {
         }
         let plans = plan_pinned_mini_attention_weights(CONFIG, &tensors, layer).unwrap();
         assert_eq!(plans.len(), 11);
-        for plan in &plans {
+        for (plan, graph_weight) in plans.iter().zip(graph_weights) {
+            assert_eq!(
+                plan.logical_name(),
+                format!("layers.{layer}.attention.{graph_weight}")
+            );
             let actual = tensors
                 .iter()
                 .find(|tensor| tensor.name == plan.checkpoint_name())

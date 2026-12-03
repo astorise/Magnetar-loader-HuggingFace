@@ -28,6 +28,11 @@ pub struct OlalaAttentionWeightPlan {
 }
 
 impl OlalaAttentionWeightPlan {
+    /// Name of the graph weight expected by the Olala Component.
+    pub fn logical_name(&self) -> &str {
+        self.inner.logical_name()
+    }
+
     pub fn checkpoint_name(&self) -> &str {
         self.inner.checkpoint_name()
     }
@@ -68,37 +73,53 @@ pub fn plan_pinned_mini_attention_weights(
             reason: format!("layer {layer} is not a pinned mini attention layer"),
         });
     }
-    let matrix = |name, width| {
+    let matrix = |name, logical, width| {
         (
             name,
+            logical,
             ModelDType::Bf16,
             vec![width, HIDDEN],
             vec![HIDDEN, width],
             Transform::Transpose,
         )
     };
-    let vector = |name, dtype, width| (name, dtype, vec![width], vec![width], Transform::Identity);
+    let vector = |name, logical, dtype, width| {
+        (
+            name,
+            logical,
+            dtype,
+            vec![width],
+            vec![width],
+            Transform::Identity,
+        )
+    };
     let rules = [
-        matrix("c_q.weight", QUERY_HEADS * HEAD_DIM),
-        matrix("W_A_k.weight", KV_HEADS * RANK),
-        matrix("W_B_k.weight", RANK * HEAD_DIM),
-        matrix("W_A_v.weight", KV_HEADS * RANK),
-        matrix("W_B_v.weight", RANK * HEAD_DIM),
-        matrix("shift_proj_k.weight", KV_HEADS),
-        matrix("shift_proj_v.weight", KV_HEADS),
-        matrix("lambda_proj.weight", KV_HEADS),
-        vector("q_norm.norm.weight", ModelDType::Bf16, HEAD_DIM),
-        vector("k_norm.norm.weight", ModelDType::Bf16, HEAD_DIM),
-        vector("softmax_scaler", ModelDType::F32, QUERY_HEADS),
+        matrix("c_q.weight", "query", QUERY_HEADS * HEAD_DIM),
+        matrix("W_A_k.weight", "a_key", KV_HEADS * RANK),
+        matrix("W_B_k.weight", "b_key", RANK * HEAD_DIM),
+        matrix("W_A_v.weight", "a_value", KV_HEADS * RANK),
+        matrix("W_B_v.weight", "b_value", RANK * HEAD_DIM),
+        matrix("shift_proj_k.weight", "shift_key", KV_HEADS),
+        matrix("shift_proj_v.weight", "shift_value", KV_HEADS),
+        matrix("lambda_proj.weight", "lambda", KV_HEADS),
+        vector("q_norm.norm.weight", "q_norm", ModelDType::Bf16, HEAD_DIM),
+        vector("k_norm.norm.weight", "k_norm", ModelDType::Bf16, HEAD_DIM),
+        vector(
+            "softmax_scaler",
+            "softmax_scaler",
+            ModelDType::F32,
+            QUERY_HEADS,
+        ),
     ];
     rules
         .into_iter()
         .map(
-            |(suffix, dtype, checkpoint_shape, operator_shape, transform)| {
+            |(suffix, logical, dtype, checkpoint_shape, operator_shape, transform)| {
                 let name = format!("model.layers.{layer}.mixer.{suffix}");
                 checked_weight_plan(
                     inventory,
                     name,
+                    format!("layers.{layer}.attention.{logical}"),
                     dtype,
                     checkpoint_shape,
                     operator_shape,
