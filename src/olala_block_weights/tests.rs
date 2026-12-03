@@ -303,3 +303,180 @@ fn oversized_weights_are_rejected_before_source_read() {
         ));
     }
 }
+
+#[test]
+fn mapped_experts_are_read_individually_and_transposed() {
+    use magnetar_runtime::production_model_ingestion::MappedPayload;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone, Debug)]
+    struct GeneratedMapping {
+        length: u64,
+        expert_bytes: usize,
+        reads: Arc<Mutex<Vec<u64>>>,
+        nonfinite: bool,
+    }
+    impl MappedPayload for GeneratedMapping {
+        fn len(&self) -> u64 {
+            self.length
+        }
+        fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), ProductionIngestionError> {
+            assert_eq!(out.len(), self.expert_bytes);
+            assert_eq!(offset % self.expert_bytes as u64, 0);
+            assert!(offset + out.len() as u64 <= self.length);
+            self.reads.lock().unwrap().push(offset);
+            for (index, bytes) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let bits = if self.nonfinite && index == 0 {
+                    0x7f80_u16
+                } else {
+                    (((index % 127) as f32).to_bits() >> 16) as u16
+                };
+                bytes.copy_from_slice(&bits.to_le_bytes());
+            }
+            Ok(())
+        }
+        fn prefetch(&self, _: &[(u64, u64)]) {}
+    }
+    struct MappedSource {
+        expected: ProductionPayloadRange,
+        mapping: Option<Arc<GeneratedMapping>>,
+        maps: Arc<AtomicUsize>,
+    }
+    impl ProductionArtifactPayloadSource for MappedSource {
+        fn read_payload(
+            &self,
+            _: &ProductionPayloadRange,
+        ) -> Result<Vec<u8>, ProductionIngestionError> {
+            panic!("a bounded expert read must not read the full tensor")
+        }
+        fn map_payload(
+            &self,
+            range: &ProductionPayloadRange,
+        ) -> Result<Option<Arc<dyn MappedPayload>>, ProductionIngestionError> {
+            assert_eq!(range, &self.expected);
+            self.maps.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .mapping
+                .as_ref()
+                .map(|mapping| Arc::clone(mapping) as Arc<dyn MappedPayload>))
+        }
+    }
+
+    let tensors = inventory();
+    let plans = plan_pinned_mini_block_weights(CONFIG, &tensors, 0).unwrap();
+    for (name, rows, cols) in [
+        ("moe.experts_in", 768_usize, 384_usize),
+        ("moe.experts_out", 384, 768),
+    ] {
+        let mut plan = plans
+            .iter()
+            .find(|plan| plan.logical_name().ends_with(name))
+            .unwrap()
+            .clone();
+        plan.range.digest = Some(ModelDigest::sha256(b"declared-tensor-digest"));
+        let expert = 173_u64;
+        let expert_bytes = rows * cols * 2;
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let maps = Arc::new(AtomicUsize::new(0));
+        let mapping = Arc::new(GeneratedMapping {
+            length: plan.range.length,
+            expert_bytes,
+            reads: Arc::clone(&reads),
+            nonfinite: false,
+        });
+        let source = MappedSource {
+            expected: plan.range.clone(),
+            mapping: Some(Arc::clone(&mapping)),
+            maps: Arc::clone(&maps),
+        };
+        let mapped = plan.map_experts(&source).unwrap();
+        let tensor = mapped.read_f32(expert).unwrap();
+        assert_eq!(tensor.shape, [cols as u64, rows as u64]);
+        for (row, col) in [
+            (0, 0),
+            (0, cols - 1),
+            (rows - 1, 0),
+            (rows / 2, cols / 2),
+            (rows - 1, cols - 1),
+        ] {
+            assert_eq!(
+                tensor.data[col * rows + row],
+                ((row * cols + col) % 127) as f32
+            );
+        }
+        assert_eq!(
+            mapped.read_f32(17).unwrap().shape,
+            [cols as u64, rows as u64]
+        );
+        assert_eq!(
+            *reads.lock().unwrap(),
+            [expert * expert_bytes as u64, 17 * expert_bytes as u64]
+        );
+        assert_eq!(maps.load(Ordering::SeqCst), 1);
+        assert!(mapped.read_f32(256).is_err());
+        assert_eq!(
+            reads.lock().unwrap().len(),
+            2,
+            "invalid expert must fail before reading"
+        );
+
+        let short = MappedSource {
+            expected: plan.range.clone(),
+            mapping: Some(Arc::new(GeneratedMapping {
+                length: plan.range.length - 1,
+                ..(*mapping).clone()
+            })),
+            maps: Arc::new(AtomicUsize::new(0)),
+        };
+        assert!(plan.map_experts(&short).is_err());
+        let unavailable = MappedSource {
+            expected: plan.range.clone(),
+            mapping: None,
+            maps: Arc::new(AtomicUsize::new(0)),
+        };
+        assert!(matches!(
+            plan.map_experts(&unavailable),
+            Err(ProductionIngestionError::UnsupportedFormat { .. })
+        ));
+        let invalid = MappedSource {
+            expected: plan.range.clone(),
+            mapping: Some(Arc::new(GeneratedMapping {
+                nonfinite: true,
+                ..(*mapping).clone()
+            })),
+            maps: Arc::new(AtomicUsize::new(0)),
+        };
+        assert!(
+            plan.map_experts(&invalid)
+                .unwrap()
+                .read_f32(expert)
+                .is_err()
+        );
+    }
+    let non_expert = plans
+        .iter()
+        .find(|plan| plan.logical_name().ends_with("mixer_proj"))
+        .unwrap();
+    struct NeverMap;
+    impl ProductionArtifactPayloadSource for NeverMap {
+        fn read_payload(
+            &self,
+            _: &ProductionPayloadRange,
+        ) -> Result<Vec<u8>, ProductionIngestionError> {
+            panic!("must not read")
+        }
+        fn map_payload(
+            &self,
+            _: &ProductionPayloadRange,
+        ) -> Result<Option<Arc<dyn MappedPayload>>, ProductionIngestionError> {
+            panic!("must not map")
+        }
+    }
+    assert!(matches!(
+        non_expert.map_experts(&NeverMap),
+        Err(ProductionIngestionError::UnsupportedFormat { .. })
+    ));
+}

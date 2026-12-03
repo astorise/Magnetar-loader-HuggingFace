@@ -56,7 +56,9 @@ native BF16 or GPU execution.
 the pinned mini's non-mixer weights, including its embeddings, geodesic
 scalars and expert matrices. Its F32 reader is bounded to 67,108,864 elements
 per tensor and rejects larger embeddings and expert matrices before reading
-them. Those tensors still need a separately qualified bounded loading path.
+them. `map_experts` instead maps the source once and reads and converts one
+expert at a time, without falling back to a full-tensor read. Embeddings and
+provider integration of mapped experts still need separate qualification.
 
 `src/fp8.rs` supports E4M3FN weights with F32 block scales and the declared
 dynamic FP8 configuration. It validates weight and scale geometry, including
