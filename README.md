@@ -52,6 +52,12 @@ attention layer, including the checkpoint's projection transpositions. This
 is a partial weight mapping; it does not load the complete model or qualify
 native BF16 or GPU execution.
 
+`olala_block_weights` validates names, storage types, shapes and ranges for
+the pinned mini's non-mixer weights, including its embeddings, geodesic
+scalars and expert matrices. Its F32 reader is bounded to 67,108,864 elements
+per tensor and rejects larger embeddings and expert matrices before reading
+them. Those tensors still need a separately qualified bounded loading path.
+
 `src/fp8.rs` supports E4M3FN weights with F32 block scales and the declared
 dynamic FP8 configuration. It validates weight and scale geometry, including
 scales in another shard, and converts on demand before graph loading. The
