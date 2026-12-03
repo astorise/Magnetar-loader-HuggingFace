@@ -41,6 +41,20 @@ fn inventory() -> Vec<ModelTensorMetadata> {
 fn plans_all_pinned_mamba_layers_against_the_checkpoint_header() {
     let tensors = inventory();
     assert_eq!(tensors.len(), 29 * 11);
+    // Weight-edge order used by the Olala Component's Mamba graph.
+    let graph_weights = [
+        "in_proj",
+        "in_proj_dyn",
+        "dt_bias",
+        "b_norm",
+        "c_norm",
+        "q_bias",
+        "k_bias",
+        "x_proj",
+        "z_proj",
+        "out_proj",
+        "skip",
+    ];
     let mut count = 0;
     for (layer, &kind) in LAYOUT.iter().enumerate() {
         if kind != b'M' {
@@ -49,7 +63,11 @@ fn plans_all_pinned_mamba_layers_against_the_checkpoint_header() {
         }
         let plans = plan_pinned_mini_mamba_weights(CONFIG, &tensors, layer).unwrap();
         assert_eq!(plans.len(), 11);
-        for plan in &plans {
+        for (plan, graph_weight) in plans.iter().zip(graph_weights) {
+            assert_eq!(
+                plan.logical_name(),
+                format!("layers.{layer}.mamba3.{graph_weight}")
+            );
             let actual = tensors
                 .iter()
                 .find(|tensor| tensor.name == plan.checkpoint_name())
@@ -127,6 +145,7 @@ fn plan(
     transform: Transform,
 ) -> OlalaMambaWeightPlan {
     OlalaMambaWeightPlan {
+        logical_name: "test".into(),
         checkpoint_shape: shape.to_vec(),
         operator_shape: output.to_vec(),
         dtype,

@@ -38,6 +38,7 @@ pub(crate) enum Transform {
 /// and payload source; indexed checkpoints also require trusted shard digests.
 #[derive(Clone, Debug)]
 pub struct OlalaMambaWeightPlan {
+    logical_name: String,
     checkpoint_shape: Vec<u64>,
     operator_shape: Vec<u64>,
     dtype: ModelDType,
@@ -46,6 +47,11 @@ pub struct OlalaMambaWeightPlan {
 }
 
 impl OlalaMambaWeightPlan {
+    /// Name of the graph weight expected by the Olala Component.
+    pub fn logical_name(&self) -> &str {
+        &self.logical_name
+    }
+
     pub fn checkpoint_name(&self) -> &str {
         &self.range.identity
     }
@@ -156,19 +162,30 @@ pub fn plan_pinned_mini_mamba_weights(
             reason: format!("layer {layer} is not a pinned mini Mamba-3 layer"),
         });
     }
-    let matrix = |name, width| {
+    let matrix = |name, logical, width| {
         (
             name,
+            logical,
             ModelDType::Bf16,
             vec![width, HIDDEN],
             vec![HIDDEN, width],
             Transform::Transpose,
         )
     };
-    let vector = |name, dtype, width| (name, dtype, vec![width], vec![width], Transform::Identity);
-    let ranked = |name, width| {
+    let vector = |name, logical, dtype, width| {
         (
             name,
+            logical,
+            dtype,
+            vec![width],
+            vec![width],
+            Transform::Identity,
+        )
+    };
+    let ranked = |name, logical, width| {
+        (
+            name,
+            logical,
             ModelDType::F32,
             vec![HEADS, RANK, width],
             vec![RANK, HEADS, width],
@@ -176,24 +193,25 @@ pub fn plan_pinned_mini_mamba_weights(
         )
     };
     let rules = [
-        matrix("in_proj.weight", PROJECTION),
-        matrix("in_proj_dyn.weight", DYNAMIC),
-        vector("dt_bias", ModelDType::F32, HEADS),
-        vector("B_norm.norm.weight", ModelDType::Bf16, STATE_DIM),
-        vector("C_norm.norm.weight", ModelDType::Bf16, STATE_DIM),
-        ranked("C_bias", STATE_DIM),
-        ranked("B_bias", STATE_DIM),
-        ranked("in_proj_mimo_x", HEAD_DIM),
-        ranked("in_proj_mimo_z", HEAD_DIM),
-        ranked("out_proj_mimo", HEAD_DIM),
-        vector("D", ModelDType::F32, HEADS),
+        matrix("in_proj.weight", "in_proj", PROJECTION),
+        matrix("in_proj_dyn.weight", "in_proj_dyn", DYNAMIC),
+        vector("dt_bias", "dt_bias", ModelDType::F32, HEADS),
+        vector("B_norm.norm.weight", "b_norm", ModelDType::Bf16, STATE_DIM),
+        vector("C_norm.norm.weight", "c_norm", ModelDType::Bf16, STATE_DIM),
+        ranked("C_bias", "q_bias", STATE_DIM),
+        ranked("B_bias", "k_bias", STATE_DIM),
+        ranked("in_proj_mimo_x", "x_proj", HEAD_DIM),
+        ranked("in_proj_mimo_z", "z_proj", HEAD_DIM),
+        ranked("out_proj_mimo", "out_proj", HEAD_DIM),
+        vector("D", "skip", ModelDType::F32, HEADS),
     ];
     let mut plans = Vec::with_capacity(rules.len());
-    for (suffix, dtype, checkpoint_shape, operator_shape, transform) in rules {
+    for (suffix, logical, dtype, checkpoint_shape, operator_shape, transform) in rules {
         let name = format!("model.layers.{layer}.mixer.{suffix}");
         plans.push(checked_weight_plan(
             inventory,
             name,
+            format!("layers.{layer}.mamba3.{logical}"),
             dtype,
             checkpoint_shape,
             operator_shape,
@@ -219,6 +237,7 @@ pub(crate) fn require_pinned_mini_config(config: &[u8]) -> Result<(), Production
 pub(crate) fn checked_weight_plan(
     inventory: &[ModelTensorMetadata],
     name: String,
+    logical_name: String,
     dtype: ModelDType,
     checkpoint_shape: Vec<u64>,
     operator_shape: Vec<u64>,
@@ -255,6 +274,7 @@ pub(crate) fn checked_weight_plan(
         return Err(invalid(format!("invalid tensor range for {name}")));
     }
     Ok(OlalaMambaWeightPlan {
+        logical_name,
         checkpoint_shape,
         operator_shape,
         dtype,
