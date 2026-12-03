@@ -34,6 +34,7 @@ pub mod nemotron_profile;
 pub mod nemotron_weights;
 pub mod olala_attention_weights;
 pub mod olala_block_weights;
+pub mod olala_embedding_source;
 pub mod olala_mamba_weights;
 pub mod olala_profile;
 mod tokenizer;
