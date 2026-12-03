@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 pub const PINNED_MINI_CONFIG_SHA256: &str =
     "f2668c0a369eeb2285e21edb46dd6307c32d55aaaefa985a1abf0eeb73dbd8e3";
 
-const LAYOUT: &[u8] = b"MMMMVMMMMVMMMMVMMMMVMMMMVMMMMVMMMMVM";
+pub(crate) const LAYOUT: &[u8] = b"MMMMVMMMMVMMMMVMMMMVMMMMVMMMMVMMMMVM";
 const MAX_ELEMENTS: u64 = 67_108_864;
 const HIDDEN: u64 = 1536;
 const HEADS: u64 = 48;
@@ -26,7 +26,7 @@ const PROJECTION: u64 = 6288;
 const DYNAMIC: u64 = 1056;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Transform {
+pub(crate) enum Transform {
     Identity,
     Transpose,
     SwapHeadAndRank,
@@ -71,7 +71,7 @@ impl OlalaMambaWeightPlan {
         let width = match self.dtype {
             ModelDType::Bf16 => 2usize,
             ModelDType::F32 => 4usize,
-            _ => return Err(invalid("unsupported Mamba-3 storage dtype")),
+            _ => return Err(invalid("unsupported Olala storage dtype")),
         };
         let count = self
             .checkpoint_shape
@@ -82,13 +82,13 @@ impl OlalaMambaWeightPlan {
                     .filter(|&value| dim > 0 && value <= MAX_ELEMENTS)
             })
             .filter(|_| !self.checkpoint_shape.is_empty())
-            .ok_or_else(|| invalid("invalid Mamba-3 tensor shape"))?;
-        let count = usize::try_from(count).map_err(|_| invalid("Mamba-3 tensor is too large"))?;
+            .ok_or_else(|| invalid("invalid Olala tensor shape"))?;
+        let count = usize::try_from(count).map_err(|_| invalid("Olala tensor is too large"))?;
         let expected = count
             .checked_mul(width)
-            .ok_or_else(|| invalid("Mamba-3 tensor length overflow"))?;
+            .ok_or_else(|| invalid("Olala tensor length overflow"))?;
         if u64::try_from(expected).ok() != Some(self.range.length) {
-            return Err(invalid("Mamba-3 tensor range has an invalid length"));
+            return Err(invalid("Olala tensor range has an invalid length"));
         }
         let (first, second, trailing) = match self.transform {
             Transform::Identity if self.checkpoint_shape == self.operator_shape => (0, 0, 0),
@@ -98,7 +98,7 @@ impl OlalaMambaWeightPlan {
                     usize::try_from(*cols).map_err(|_| invalid("matrix is too large"))?,
                     0,
                 ),
-                _ => return Err(invalid("invalid Mamba-3 projection shape")),
+                _ => return Err(invalid("invalid Olala projection shape")),
             },
             Transform::SwapHeadAndRank => match self.checkpoint_shape.as_slice() {
                 [heads, rank, width] if self.operator_shape == [*rank, *heads, *width] => (
@@ -106,13 +106,13 @@ impl OlalaMambaWeightPlan {
                     usize::try_from(*rank).map_err(|_| invalid("rank is too large"))?,
                     usize::try_from(*width).map_err(|_| invalid("width is too large"))?,
                 ),
-                _ => return Err(invalid("invalid Mamba-3 head/rank shape")),
+                _ => return Err(invalid("invalid Olala head/rank shape")),
             },
-            _ => return Err(invalid("invalid Mamba-3 tensor transform")),
+            _ => return Err(invalid("invalid Olala tensor transform")),
         };
         let bytes = source.read_payload(&self.range)?;
         if bytes.len() != expected {
-            return Err(invalid("Mamba-3 tensor payload has an invalid length"));
+            return Err(invalid("Olala tensor payload has an invalid length"));
         }
         let mut values = vec![0f32; count];
         for (index, chunk) in bytes.chunks_exact(width).enumerate() {
@@ -124,7 +124,7 @@ impl OlalaMambaWeightPlan {
                 _ => unreachable!(),
             };
             if !value.is_finite() {
-                return Err(invalid("Mamba-3 tensor contains a non-finite value"));
+                return Err(invalid("Olala tensor contains a non-finite value"));
             }
             let target = match self.transform {
                 Transform::Identity => index,
@@ -138,7 +138,7 @@ impl OlalaMambaWeightPlan {
             values[target] = value;
         }
         HostTensor::new(self.operator_shape.clone(), values)
-            .map_err(|error| invalid(format!("invalid Mamba-3 tensor: {error}")))
+            .map_err(|error| invalid(format!("invalid Olala tensor: {error}")))
     }
 }
 
@@ -150,15 +150,7 @@ pub fn plan_pinned_mini_mamba_weights(
     inventory: &[ModelTensorMetadata],
     layer: usize,
 ) -> Result<Vec<OlalaMambaWeightPlan>, ProductionIngestionError> {
-    let digest: String = Sha256::digest(config)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    if digest != PINNED_MINI_CONFIG_SHA256 {
-        return Err(ProductionIngestionError::UnsupportedFormat {
-            reason: "Olala configuration is not the pinned mini profile".into(),
-        });
-    }
+    require_pinned_mini_config(config)?;
     if LAYOUT.get(layer) != Some(&b'M') {
         return Err(ProductionIngestionError::UnsupportedFormat {
             reason: format!("layer {layer} is not a pinned mini Mamba-3 layer"),
@@ -199,53 +191,84 @@ pub fn plan_pinned_mini_mamba_weights(
     let mut plans = Vec::with_capacity(rules.len());
     for (suffix, dtype, checkpoint_shape, operator_shape, transform) in rules {
         let name = format!("model.layers.{layer}.mixer.{suffix}");
-        let mut matches = inventory.iter().filter(|tensor| tensor.name == name);
-        let tensor = matches
-            .next()
-            .ok_or_else(|| invalid(format!("missing tensor {name}")))?;
-        if matches.next().is_some()
-            || tensor.shape != checkpoint_shape
-            || tensor.storage_dtype != dtype
-            || tensor.quantization.is_some()
-            || tensor.layout.is_some()
-        {
-            return Err(invalid(format!("invalid tensor metadata for {name}")));
-        }
-        let elements = checkpoint_shape
-            .iter()
-            .try_fold(1u64, |count, &dim| {
-                count
-                    .checked_mul(dim)
-                    .filter(|&value| dim > 0 && value <= MAX_ELEMENTS)
-            })
-            .ok_or_else(|| invalid(format!("invalid tensor shape for {name}")))?;
-        let width = if dtype == ModelDType::Bf16 { 2 } else { 4 };
-        let length = elements
-            .checked_mul(width)
-            .ok_or_else(|| invalid("tensor length overflow"))?;
-        let offset = tensor
-            .offset_bytes
-            .ok_or_else(|| invalid(format!("missing tensor offset for {name}")))?;
-        if tensor.size_bytes != Some(length) || offset.checked_add(length).is_none() {
-            return Err(invalid(format!("invalid tensor range for {name}")));
-        }
-        plans.push(OlalaMambaWeightPlan {
+        plans.push(checked_weight_plan(
+            inventory,
+            name,
+            dtype,
             checkpoint_shape,
             operator_shape,
-            dtype,
             transform,
-            range: ProductionPayloadRange {
-                identity: name,
-                offset,
-                length,
-                digest: tensor.digest.clone(),
-            },
-        });
+        )?);
     }
     Ok(plans)
 }
 
-fn invalid(reason: impl Into<String>) -> ProductionIngestionError {
+pub(crate) fn require_pinned_mini_config(config: &[u8]) -> Result<(), ProductionIngestionError> {
+    let digest: String = Sha256::digest(config)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if digest != PINNED_MINI_CONFIG_SHA256 {
+        return Err(ProductionIngestionError::UnsupportedFormat {
+            reason: "Olala configuration is not the pinned mini profile".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_weight_plan(
+    inventory: &[ModelTensorMetadata],
+    name: String,
+    dtype: ModelDType,
+    checkpoint_shape: Vec<u64>,
+    operator_shape: Vec<u64>,
+    transform: Transform,
+) -> Result<OlalaMambaWeightPlan, ProductionIngestionError> {
+    let mut matches = inventory.iter().filter(|tensor| tensor.name == name);
+    let tensor = matches
+        .next()
+        .ok_or_else(|| invalid(format!("missing tensor {name}")))?;
+    if matches.next().is_some()
+        || tensor.shape != checkpoint_shape
+        || tensor.storage_dtype != dtype
+        || tensor.quantization.is_some()
+        || tensor.layout.is_some()
+    {
+        return Err(invalid(format!("invalid tensor metadata for {name}")));
+    }
+    let elements = checkpoint_shape
+        .iter()
+        .try_fold(1u64, |count, &dim| {
+            count
+                .checked_mul(dim)
+                .filter(|&value| dim > 0 && value <= MAX_ELEMENTS)
+        })
+        .ok_or_else(|| invalid(format!("invalid tensor shape for {name}")))?;
+    let width = if dtype == ModelDType::Bf16 { 2 } else { 4 };
+    let length = elements
+        .checked_mul(width)
+        .ok_or_else(|| invalid("tensor length overflow"))?;
+    let offset = tensor
+        .offset_bytes
+        .ok_or_else(|| invalid(format!("missing tensor offset for {name}")))?;
+    if tensor.size_bytes != Some(length) || offset.checked_add(length).is_none() {
+        return Err(invalid(format!("invalid tensor range for {name}")));
+    }
+    Ok(OlalaMambaWeightPlan {
+        checkpoint_shape,
+        operator_shape,
+        dtype,
+        transform,
+        range: ProductionPayloadRange {
+            identity: name,
+            offset,
+            length,
+            digest: tensor.digest.clone(),
+        },
+    })
+}
+
+pub(crate) fn invalid(reason: impl Into<String>) -> ProductionIngestionError {
     ProductionIngestionError::MalformedMetadata {
         reason: reason.into(),
     }

@@ -46,6 +46,11 @@ validates one Mamba-3 layer's checkpoint metadata and decodes its BF16/F32
 weights to the portable mixer's F32 layouts, including head/rank permutation.
 It requires an independently authorized source and does not ingest the rest
 of the checkpoint or enable generic Olala loading.
+`olala_attention_weights` applies the same bounded range checks and F32
+conversion to the eleven differential-attention tensors of each pinned
+attention layer, including the checkpoint's projection transpositions. This
+is a partial weight mapping; it does not load the complete model or qualify
+native BF16 or GPU execution.
 
 `src/fp8.rs` supports E4M3FN weights with F32 block scales and the declared
 dynamic FP8 configuration. It validates weight and scale geometry, including
