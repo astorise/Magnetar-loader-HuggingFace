@@ -65,6 +65,44 @@ impl OlalaBlockWeightPlan {
         &self.range
     }
 
+    /// Map the pinned mini's LM head as its stored `[vocabulary, hidden]`
+    /// rows. This does not produce the transposed `[hidden, vocabulary]`
+    /// graph weight or execute a projection: a consumer must explicitly
+    /// support a row-wise projection. An unavailable mapping is an error,
+    /// never a request to read the whole tensor.
+    ///
+    /// As for other mapped payloads, the caller must authorize the source,
+    /// and the source must verify declared digests and keep its bytes stable
+    /// throughout the mapping's lifetime.
+    pub fn map_lm_head_rows<S: ProductionArtifactPayloadSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Result<magnetar_runtime::RowTable, ProductionIngestionError> {
+        if self.logical_name != "lm_head"
+            || self.range.identity != "lm_head.weight"
+            || self.dtype != ModelDType::Bf16
+            || self.transform != OlalaBlockWeightTransform::Transpose
+            || self.checkpoint_shape != [VOCABULARY, HIDDEN]
+            || self.operator_shape != [HIDDEN, VOCABULARY]
+        {
+            return Err(ProductionIngestionError::UnsupportedFormat {
+                reason: "Olala tensor is not the pinned mini LM head".into(),
+            });
+        }
+        let mapped = source.map_payload(&self.range)?.ok_or_else(|| {
+            ProductionIngestionError::UnsupportedFormat {
+                reason: "Olala LM head source cannot map the validated tensor range".into(),
+            }
+        })?;
+        magnetar_runtime::RowTable::new(
+            mapped,
+            VOCABULARY,
+            HIDDEN,
+            magnetar_runtime::RowTableDType::Bf16,
+        )
+        .map_err(|error| invalid(format!("invalid Olala LM head mapping: {error}")))
+    }
+
     /// Decode one tensor to F32. Tensors exceeding the explicit element cap
     /// fail before a source read; they need a separate bounded loading path.
     pub fn read_f32<S: ProductionArtifactPayloadSource + ?Sized>(
