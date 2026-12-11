@@ -57,8 +57,11 @@ the pinned mini's non-mixer weights, including its embeddings, geodesic
 scalars and expert matrices. Its F32 reader is bounded to 67,108,864 elements
 per tensor and rejects larger embeddings and expert matrices before reading
 them. `map_experts` instead maps the source once and reads and converts one
-expert at a time, without falling back to a full-tensor read. Embeddings and
-provider integration of mapped experts still need separate qualification.
+expert at a time, without falling back to a full-tensor read.
+`map_lm_head_rows` maps the pinned head as stored `[vocabulary, hidden]`
+BF16 rows without reading the full tensor. A consumer still needs a row-wise
+projection: this does not create the transposed graph weight or run the model.
+Provider integration of mapped experts remains unqualified.
 
 `src/fp8.rs` supports E4M3FN weights with F32 block scales and the declared
 dynamic FP8 configuration. It validates weight and scale geometry, including

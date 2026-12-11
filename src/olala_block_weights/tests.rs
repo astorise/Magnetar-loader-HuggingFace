@@ -68,6 +68,102 @@ fn plans_all_used_non_mixer_tensors_from_the_real_header() {
 }
 
 #[test]
+fn pinned_lm_head_maps_checkpoint_rows_without_a_whole_tensor_read() {
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct Mapping {
+        length: u64,
+        reads: Arc<Mutex<Vec<(u64, usize)>>>,
+    }
+    impl MappedPayload for Mapping {
+        fn len(&self) -> u64 {
+            self.length
+        }
+        fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), ProductionIngestionError> {
+            assert_eq!(offset % (HIDDEN * 2), 0);
+            assert_eq!(out.len(), (HIDDEN * 2) as usize);
+            assert!(offset + out.len() as u64 <= self.length);
+            self.reads.lock().unwrap().push((offset, out.len()));
+            let value = (offset / (HIDDEN * 2) % 4 + 1) as f32;
+            let bits = ((value.to_bits() >> 16) as u16).to_le_bytes();
+            for element in out.as_chunks_mut::<2>().0 {
+                element.copy_from_slice(&bits);
+            }
+            Ok(())
+        }
+        fn prefetch(&self, _: &[(u64, u64)]) {}
+    }
+    struct Source {
+        expected: ProductionPayloadRange,
+        mapping: Option<Arc<Mapping>>,
+    }
+    impl ProductionArtifactPayloadSource for Source {
+        fn read_payload(
+            &self,
+            _: &ProductionPayloadRange,
+        ) -> Result<Vec<u8>, ProductionIngestionError> {
+            panic!("LM head must never be read whole")
+        }
+        fn map_payload(
+            &self,
+            range: &ProductionPayloadRange,
+        ) -> Result<Option<Arc<dyn MappedPayload>>, ProductionIngestionError> {
+            assert_eq!(range, &self.expected);
+            Ok(self
+                .mapping
+                .as_ref()
+                .map(|mapping| Arc::clone(mapping) as Arc<dyn MappedPayload>))
+        }
+    }
+
+    let mut plans = plan_pinned_mini_model_weights(CONFIG, &inventory()).unwrap();
+    plans[1].range.digest = Some(ModelDigest::sha256(b"declared-head-digest"));
+    let head = &plans[1];
+    assert_eq!(head.checkpoint_name(), "lm_head.weight");
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let source = Source {
+        expected: head.range.clone(),
+        mapping: Some(Arc::new(Mapping {
+            length: head.range.length,
+            reads: reads.clone(),
+        })),
+    };
+    let table = head.map_lm_head_rows(&source).unwrap();
+    assert_eq!((table.rows(), table.columns()), (VOCABULARY, HIDDEN));
+    let rows = [3, 0, VOCABULARY - 1, 3];
+    let result = table.read_rows(&rows).unwrap();
+    for (index, row) in rows.iter().enumerate() {
+        let expected = (row % 4 + 1) as f32;
+        assert!(
+            result[index * HIDDEN as usize..(index + 1) * HIDDEN as usize]
+                .iter()
+                .all(|&value| value == expected)
+        );
+    }
+    assert_eq!(
+        *reads.lock().unwrap(),
+        rows.map(|row| (row * HIDDEN * 2, (HIDDEN * 2) as usize))
+    );
+    assert!(table.read_rows(&[VOCABULARY]).is_err());
+    assert_eq!(reads.lock().unwrap().len(), rows.len());
+    let unavailable = Source {
+        expected: head.range.clone(),
+        mapping: None,
+    };
+    assert!(head.map_lm_head_rows(&unavailable).is_err());
+    let short = Source {
+        expected: head.range.clone(),
+        mapping: Some(Arc::new(Mapping {
+            length: head.range.length - 1,
+            reads,
+        })),
+    };
+    assert!(head.map_lm_head_rows(&short).is_err());
+    assert!(plans[0].map_lm_head_rows(&unavailable).is_err());
+}
+
+#[test]
 fn rejects_unpinned_config_and_inconsistent_metadata() {
     let tensors = inventory();
     let mut changed_config = CONFIG.to_vec();
