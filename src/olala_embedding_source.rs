@@ -1,4 +1,4 @@
-//! Bounded access to the pinned Olala mini token embedding.
+//! Bounded access to the pinned Olala mini embedding and language head.
 //!
 //! The checkpoint and Component use different names for the same untransposed
 //! BF16 table. This adapter forwards the validated checkpoint range to the
@@ -60,19 +60,71 @@ pub fn prepare_pinned_mini_embedding_source<S: ProductionArtifactPayloadSource>(
     ))
 }
 
+/// Prepare the pinned mini's LM-head metadata and source for stored-row
+/// materialization. The logical graph shape is `[hidden, vocabulary]`, while
+/// the BF16 checkpoint bytes are `[vocabulary, hidden]`; the metadata marks
+/// the stored bytes as transposed. Consumers must explicitly support this
+/// orientation; this adapter does not implement a projection or enable
+/// production graph execution.
+///
+/// The caller must authorize the artifact and source, use the same inspected
+/// inventory and account for the renamed metadata in its manifest. The source
+/// must authenticate declared digests and keep mapped bytes stable. Pass
+/// `lm_head` in the row-addressed set; whole-tensor fallback is refused.
+pub fn prepare_pinned_mini_lm_head_source<S: ProductionArtifactPayloadSource>(
+    config: &[u8],
+    inventory: &[ModelTensorMetadata],
+    source: S,
+) -> Result<(ModelTensorMetadata, OlalaLmHeadPayloadSource<S>), ProductionIngestionError> {
+    let plans = plan_pinned_mini_model_weights(config, inventory)?;
+    let plan = plans
+        .iter()
+        .find(|plan| plan.logical_name() == "lm_head")
+        .ok_or_else(|| malformed("missing Olala LM head plan"))?;
+    if plan.transform() != OlalaBlockWeightTransform::Transpose
+        || inventory
+            .iter()
+            .any(|tensor| tensor.name == plan.logical_name())
+    {
+        return Err(malformed("invalid or conflicting Olala LM head"));
+    }
+    let mut metadata = inventory
+        .iter()
+        .find(|tensor| tensor.name == plan.checkpoint_name())
+        .ok_or_else(|| malformed("missing Olala LM head metadata"))?
+        .clone();
+    metadata.name = plan.logical_name().to_owned();
+    metadata.shape = plan.operator_shape().to_vec();
+    metadata.layout = Some(magnetar_runtime::packed_weight::TRANSPOSED_STORAGE_LAYOUT.into());
+    let checkpoint_range = plan.payload_range().clone();
+    let mut logical_range = checkpoint_range.clone();
+    logical_range.identity = metadata.name.clone();
+    Ok((
+        metadata,
+        OlalaEmbeddingPayloadSource {
+            source,
+            logical_range,
+            checkpoint_range,
+        },
+    ))
+}
+
 fn malformed(reason: &str) -> ProductionIngestionError {
     ProductionIngestionError::MalformedMetadata {
         reason: reason.into(),
     }
 }
 
-/// A payload source that maps the Olala token table under its graph name.
+/// A payload source that maps an Olala table under its graph name.
 /// Other tensor identities pass through unchanged.
 pub struct OlalaEmbeddingPayloadSource<S> {
     source: S,
     logical_range: ProductionPayloadRange,
     checkpoint_range: ProductionPayloadRange,
 }
+
+/// The same bounded forwarding adapter when used for the pinned LM head.
+pub type OlalaLmHeadPayloadSource<S> = OlalaEmbeddingPayloadSource<S>;
 
 impl<S: ProductionArtifactPayloadSource> ProductionArtifactPayloadSource
     for OlalaEmbeddingPayloadSource<S>
@@ -86,9 +138,7 @@ impl<S: ProductionArtifactPayloadSource> ProductionArtifactPayloadSource
         }
         self.check_range(range)?;
         Err(ProductionIngestionError::UnsupportedFormat {
-            reason:
-                "Olala token embedding requires a mapped source; whole-table reads are disabled"
-                    .into(),
+            reason: "Olala table requires a mapped source; whole-table reads are disabled".into(),
         })
     }
 

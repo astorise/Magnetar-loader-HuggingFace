@@ -211,3 +211,89 @@ fn rejects_conflicting_name_and_unpinned_inventory() {
             .is_err()
     );
 }
+
+#[test]
+fn lm_head_preserves_transposed_storage_and_composes_with_embedding_adapter() {
+    let mut tensors = inventory();
+    let original = tensors
+        .iter_mut()
+        .find(|t| t.name == "lm_head.weight")
+        .unwrap();
+    original.digest = Some(ModelDigest::sha256(b"declared head digest"));
+    let checkpoint = original.clone();
+    let (inner, maps, reads, row_reads) = recording_source(checkpoint.size_bytes);
+    let (head, inner) = prepare_pinned_mini_lm_head_source(CONFIG, &tensors, inner).unwrap();
+    let (embedding, source) =
+        prepare_pinned_mini_embedding_source(CONFIG, &tensors, inner).unwrap();
+    let mut expected = checkpoint.clone();
+    expected.name = "lm_head".into();
+    expected.shape = vec![1536, 151_936];
+    expected.layout = Some(magnetar_runtime::packed_weight::TRANSPOSED_STORAGE_LAYOUT.into());
+    assert_eq!(head, expected);
+
+    let mapping = source.map_payload(&range(&head)).unwrap().unwrap();
+    assert_eq!(*maps.lock().unwrap(), [range(&checkpoint)]);
+    let table =
+        RowTable::new_transposed_storage(mapping, 1536, 151_936, RowTableDType::Bf16).unwrap();
+    assert!(table.has_transposed_storage());
+    assert_eq!((table.rows(), table.columns()), (151_936, 1536));
+    let rows = table.read_rows(&[3, 0, 3]).unwrap();
+    assert_eq!(&rows[..1536], vec![4.0; 1536]);
+    assert_eq!(&rows[1536..3072], vec![1.0; 1536]);
+    assert_eq!(&rows[3072..], vec![4.0; 1536]);
+    assert_eq!(
+        *row_reads.lock().unwrap(),
+        [(3 * 3072, 3072), (0, 3072), (3 * 3072, 3072)]
+    );
+    assert!(source.map_payload(&range(&embedding)).unwrap().is_some());
+    assert_eq!(maps.lock().unwrap()[1].identity, "model.embedding.weight");
+    assert!(reads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn lm_head_rejects_bad_ranges_unavailable_and_conflicting_metadata() {
+    let mut tensors = inventory();
+    let (inner, maps, reads, _) = recording_source(None);
+    let (head, source) = prepare_pinned_mini_lm_head_source(CONFIG, &tensors, inner).unwrap();
+    let expected = range(&head);
+    assert!(source.map_payload(&expected).unwrap().is_none());
+    assert!(matches!(
+        source.read_payload(&expected),
+        Err(ProductionIngestionError::UnsupportedFormat { .. })
+    ));
+    for changed in [
+        ProductionPayloadRange {
+            offset: expected.offset + 1,
+            ..expected.clone()
+        },
+        ProductionPayloadRange {
+            length: expected.length - 1,
+            ..expected.clone()
+        },
+        ProductionPayloadRange {
+            digest: Some(ModelDigest::sha256(b"wrong")),
+            ..expected.clone()
+        },
+    ] {
+        assert!(source.map_payload(&changed).is_err());
+        assert!(source.read_payload(&changed).is_err());
+    }
+    assert_eq!(maps.lock().unwrap().len(), 1);
+    assert!(reads.lock().unwrap().is_empty());
+    let (inner, _, _, _) = recording_source(Some(expected.length - 1));
+    let (_, source) = prepare_pinned_mini_lm_head_source(CONFIG, &tensors, inner).unwrap();
+    assert!(source.map_payload(&expected).is_err());
+    let mut conflicting = tensors
+        .iter()
+        .find(|t| t.name == "lm_head.weight")
+        .unwrap()
+        .clone();
+    conflicting.name = "lm_head".into();
+    tensors.push(conflicting);
+    assert!(
+        prepare_pinned_mini_lm_head_source(CONFIG, &tensors, recording_source(None).0).is_err()
+    );
+    assert!(
+        prepare_pinned_mini_lm_head_source(b"{}", &inventory(), recording_source(None).0).is_err()
+    );
+}

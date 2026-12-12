@@ -61,6 +61,10 @@ expert at a time, without falling back to a full-tensor read.
 `map_lm_head_rows` maps the pinned head as stored `[vocabulary, hidden]`
 BF16 rows without reading the full tensor. A consumer still needs a row-wise
 projection: this does not create the transposed graph weight or run the model.
+`prepare_pinned_mini_lm_head_source` instead provides logical graph metadata
+with transposed storage and a mapped-only source for Runtime materialization.
+It can be composed with the token-embedding adapter; it does not select or
+execute the LM head in a production graph.
 Provider integration of mapped experts remains unqualified.
 
 `src/fp8.rs` supports E4M3FN weights with F32 block scales and the declared
