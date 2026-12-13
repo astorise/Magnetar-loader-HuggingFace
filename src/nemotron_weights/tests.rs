@@ -307,7 +307,7 @@ fn pinned_mamba_plan_reads_authenticated_ranges_and_decodes_checkpoint_dtypes() 
     let a_log_name = "backbone.layers.0.mixer.A_log";
     let dt_bias_values: Vec<_> = (0..64).map(|index| (index as f32 - 24.0) / 8.0).collect();
     let a_log_values: Vec<_> = (0..64).map(|index| -0.5 - index as f32 / 64.0).collect();
-    let mut payloads = BTreeMap::from([
+    let payloads = BTreeMap::from([
         (dt_bias_name.to_string(), encode_bf16(&dt_bias_values)),
         (a_log_name.to_string(), encode_f32(&a_log_values)),
     ]);
