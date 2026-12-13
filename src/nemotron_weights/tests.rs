@@ -224,16 +224,24 @@ struct AuthorizedRanges {
 impl AuthorizedRanges {
     fn new(
         file_length: u64,
-        plans: &[NanoMambaWeightPlan],
+        inventory: &[ModelTensorMetadata],
         payloads: BTreeMap<String, Vec<u8>>,
     ) -> Self {
-        let ranges = plans
+        let ranges = inventory
             .iter()
-            .filter_map(|plan| {
-                payloads.get(plan.checkpoint_name()).map(|payload| {
+            .filter_map(|tensor| {
+                payloads.get(&tensor.name).map(|payload| {
                     (
-                        plan.checkpoint_name().to_owned(),
-                        (plan.range.clone(), payload.clone()),
+                        tensor.name.clone(),
+                        (
+                            ProductionPayloadRange {
+                                identity: tensor.name.clone(),
+                                offset: tensor.offset_bytes.unwrap(),
+                                length: tensor.size_bytes.unwrap(),
+                                digest: tensor.digest.clone(),
+                            },
+                            payload.clone(),
+                        ),
                     )
                 })
             })
@@ -336,7 +344,7 @@ fn pinned_mamba_plan_reads_authenticated_ranges_and_decodes_checkpoint_dtypes() 
         );
     }
 
-    let source = AuthorizedRanges::new(file_length, &plans, payloads.clone());
+    let source = AuthorizedRanges::new(file_length, &tensors, payloads.clone());
     let dt_bias = plans
         .iter()
         .find(|plan| plan.checkpoint_name() == dt_bias_name)
@@ -354,7 +362,24 @@ fn pinned_mamba_plan_reads_authenticated_ranges_and_decodes_checkpoint_dtypes() 
         .unwrap();
     assert_eq!(a_log.shape, [64]);
     assert_eq!(a_log.data, a_log_values);
-    payloads.clear();
+
+    let mut corrupted_payloads = payloads;
+    corrupted_payloads
+        .get_mut(dt_bias_name)
+        .unwrap()
+        .iter_mut()
+        .for_each(|byte| *byte ^= 1);
+    let corrupted_source = AuthorizedRanges::new(file_length, &tensors, corrupted_payloads);
+    let dt_bias_plan = plans
+        .iter()
+        .find(|plan| plan.checkpoint_name() == dt_bias_name)
+        .unwrap();
+    assert_eq!(
+        dt_bias_plan.read_f32(&corrupted_source),
+        Err(ProductionIngestionError::IntegrityMismatch {
+            identity: dt_bias_name.into()
+        })
+    );
 }
 
 #[test]
@@ -375,7 +400,7 @@ fn pinned_mamba_plan_rejects_payload_ranges_past_the_shard_end() {
     let bytes = encode_f32(&values);
     let mut payloads = BTreeMap::new();
     payloads.insert(a_log_name.to_string(), bytes.clone());
-    let source = AuthorizedRanges::new(file_length, &[plan.clone()], payloads);
+    let source = AuthorizedRanges::new(file_length, &tensors, payloads);
 
     assert_eq!(
         plan.read_f32(&source),
