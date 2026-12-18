@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 const CONFIG: &[u8] = include_bytes!("../../tests/fixtures/nemotron-nano-config.json");
 
@@ -195,6 +196,218 @@ fn reads_bf16_transposes_and_flattens_depthwise_convolutions() {
     .unwrap();
     assert_eq!(convolution.shape, [2, 2]);
     assert_eq!(convolution.data, [1., 2., 3., 4.]);
+}
+
+fn encode_bf16(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+        .collect()
+}
+
+fn encode_f32(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// A tiny stand-in for an authenticated Safetensors payload source. It checks
+/// the requested range against the planned identity, offset, length and digest
+/// before returning only the bytes for that tensor. The simulated file length
+/// bounds offsets without allocating the checkpoint's much larger payload.
+struct AuthorizedRanges {
+    file_length: u64,
+    ranges: BTreeMap<String, (ProductionPayloadRange, Vec<u8>)>,
+}
+
+impl AuthorizedRanges {
+    fn new(
+        file_length: u64,
+        inventory: &[ModelTensorMetadata],
+        payloads: BTreeMap<String, Vec<u8>>,
+    ) -> Self {
+        let ranges = inventory
+            .iter()
+            .filter_map(|tensor| {
+                payloads.get(&tensor.name).map(|payload| {
+                    (
+                        tensor.name.clone(),
+                        (
+                            ProductionPayloadRange {
+                                identity: tensor.name.clone(),
+                                offset: tensor.offset_bytes.unwrap(),
+                                length: tensor.size_bytes.unwrap(),
+                                digest: tensor.digest.clone(),
+                            },
+                            payload.clone(),
+                        ),
+                    )
+                })
+            })
+            .collect();
+        Self {
+            file_length,
+            ranges,
+        }
+    }
+}
+
+impl ProductionArtifactPayloadSource for AuthorizedRanges {
+    fn read_payload(
+        &self,
+        range: &ProductionPayloadRange,
+    ) -> Result<Vec<u8>, ProductionIngestionError> {
+        let end = range
+            .offset
+            .checked_add(range.length)
+            .filter(|&end| end <= self.file_length)
+            .ok_or_else(|| ProductionIngestionError::PayloadOutOfBounds {
+                identity: range.identity.clone(),
+            })?;
+        let _ = end;
+        let (authorized, payload) = self.ranges.get(&range.identity).ok_or_else(|| {
+            ProductionIngestionError::PayloadUnavailable {
+                identity: range.identity.clone(),
+            }
+        })?;
+        if authorized != range || payload.len() as u64 != range.length {
+            return Err(ProductionIngestionError::PayloadUnavailable {
+                identity: range.identity.clone(),
+            });
+        }
+        if let Some(expected) = &range.digest
+            && magnetar_runtime::model::ModelDigest::sha256(payload) != *expected
+        {
+            return Err(ProductionIngestionError::IntegrityMismatch {
+                identity: range.identity.clone(),
+            });
+        }
+        Ok(payload.clone())
+    }
+}
+
+fn layer_zero_inventory_with_offsets() -> (Vec<ModelTensorMetadata>, u64) {
+    let mut tensors = inventory();
+    let mut next_offset = 16u64;
+    for tensor in tensors
+        .iter_mut()
+        .filter(|tensor| tensor.name.starts_with("backbone.layers.0.mixer."))
+    {
+        tensor.offset_bytes = Some(next_offset);
+        next_offset += tensor.size_bytes.unwrap();
+    }
+    (tensors, next_offset)
+}
+
+#[test]
+fn pinned_mamba_plan_reads_authenticated_ranges_and_decodes_checkpoint_dtypes() {
+    let (mut tensors, file_length) = layer_zero_inventory_with_offsets();
+    let dt_bias_name = "backbone.layers.0.mixer.dt_bias";
+    let a_log_name = "backbone.layers.0.mixer.A_log";
+    let dt_bias_values: Vec<_> = (0..64).map(|index| (index as f32 - 24.0) / 8.0).collect();
+    let a_log_values: Vec<_> = (0..64).map(|index| -0.5 - index as f32 / 64.0).collect();
+    let payloads = BTreeMap::from([
+        (dt_bias_name.to_string(), encode_bf16(&dt_bias_values)),
+        (a_log_name.to_string(), encode_f32(&a_log_values)),
+    ]);
+    for name in [dt_bias_name, a_log_name] {
+        let metadata = tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == name)
+            .unwrap();
+        metadata.digest = Some(magnetar_runtime::model::ModelDigest::sha256(
+            &payloads[name],
+        ));
+    }
+
+    let plans = plan_pinned_nano_mamba_weights(CONFIG, &tensors, 0).unwrap();
+    assert_eq!(plans.len(), 8);
+    let mut spans: Vec<_> = plans
+        .iter()
+        .map(|plan| {
+            (
+                plan.range.offset,
+                plan.range.offset + plan.range.length,
+                plan.checkpoint_name(),
+            )
+        })
+        .collect();
+    spans.sort_by_key(|span| span.0);
+    assert!(spans.iter().all(|span| span.1 <= file_length));
+    for adjacent in spans.windows(2) {
+        assert!(
+            adjacent[0].1 <= adjacent[1].0,
+            "{} overlaps {}",
+            adjacent[0].2,
+            adjacent[1].2
+        );
+    }
+
+    let source = AuthorizedRanges::new(file_length, &tensors, payloads.clone());
+    let dt_bias = plans
+        .iter()
+        .find(|plan| plan.checkpoint_name() == dt_bias_name)
+        .unwrap()
+        .read_f32(&source)
+        .unwrap();
+    assert_eq!(dt_bias.shape, [64]);
+    assert_eq!(dt_bias.data, dt_bias_values);
+
+    let a_log = plans
+        .iter()
+        .find(|plan| plan.checkpoint_name() == a_log_name)
+        .unwrap()
+        .read_f32(&source)
+        .unwrap();
+    assert_eq!(a_log.shape, [64]);
+    assert_eq!(a_log.data, a_log_values);
+
+    let mut corrupted_payloads = payloads;
+    corrupted_payloads
+        .get_mut(dt_bias_name)
+        .unwrap()
+        .iter_mut()
+        .for_each(|byte| *byte ^= 1);
+    let corrupted_source = AuthorizedRanges::new(file_length, &tensors, corrupted_payloads);
+    let dt_bias_plan = plans
+        .iter()
+        .find(|plan| plan.checkpoint_name() == dt_bias_name)
+        .unwrap();
+    assert_eq!(
+        dt_bias_plan.read_f32(&corrupted_source),
+        Err(ProductionIngestionError::IntegrityMismatch {
+            identity: dt_bias_name.into()
+        })
+    );
+}
+
+#[test]
+fn pinned_mamba_plan_rejects_payload_ranges_past_the_shard_end() {
+    let (mut tensors, file_length) = layer_zero_inventory_with_offsets();
+    let a_log_name = "backbone.layers.0.mixer.A_log";
+    let metadata = tensors
+        .iter_mut()
+        .find(|tensor| tensor.name == a_log_name)
+        .unwrap();
+    metadata.offset_bytes = Some(file_length);
+    let plan = plan_pinned_nano_mamba_weights(CONFIG, &tensors, 0)
+        .unwrap()
+        .into_iter()
+        .find(|plan| plan.checkpoint_name() == a_log_name)
+        .unwrap();
+    let values: Vec<_> = (0..64).map(|index| index as f32).collect();
+    let bytes = encode_f32(&values);
+    let mut payloads = BTreeMap::new();
+    payloads.insert(a_log_name.to_string(), bytes.clone());
+    let source = AuthorizedRanges::new(file_length, &tensors, payloads);
+
+    assert_eq!(
+        plan.read_f32(&source),
+        Err(ProductionIngestionError::PayloadOutOfBounds {
+            identity: a_log_name.into()
+        })
+    );
 }
 
 #[test]
