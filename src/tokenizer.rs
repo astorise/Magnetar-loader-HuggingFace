@@ -12,12 +12,12 @@ use magnetar_runtime::model_format_roadmap::{
 use magnetar_runtime::production_model_ingestion::ProductionIngestionError;
 use magnetar_runtime::tokenizer::{
     DecodeInput, DecodeOutput, EncodeInput, EncodeOutput, SpecialToken, SpecialTokenKind,
-    TokenIdRange, TokenOffset, Tokenizer, TokenizerArtifactId, TokenizerError, TokenizerFamily,
-    TokenizerId, TokenizerMetadata, TokenizerRevision, TruncationPolicy,
+    TokenIdRange, Tokenizer, TokenizerArtifactId, TokenizerError, TokenizerFamily, TokenizerId,
+    TokenizerMetadata, TokenizerRevision, TruncationPolicy,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use tokenizers::Tokenizer as HfTokenizerImpl;
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer as HfTokenizerImpl};
 
 #[derive(Debug, Default, Deserialize)]
 struct RawTokenizerConfig {
@@ -172,7 +172,7 @@ impl HuggingFaceTokenizer {
         artifact_id: impl Into<String>,
         expected_vocab_size: Option<u64>,
     ) -> Result<Self, ProductionIngestionError> {
-        let inner = HfTokenizerImpl::from_bytes(tokenizer_json).map_err(|error| {
+        let inner = tokenizers::from_bytes(tokenizer_json).map_err(|error| {
             ProductionIngestionError::MalformedMetadata {
                 reason: format!("tokenizer.json failed to load: {error}"),
             }
@@ -240,7 +240,10 @@ impl HuggingFaceTokenizer {
                 }
             })?,
             vocabulary_size,
-            added_token_count: inner.get_added_tokens_decoder().len() as u32,
+            added_token_count: inner
+                .get_added_vocabulary()
+                .get_added_tokens_decoder()
+                .count() as u32,
             token_id_range: TokenIdRange::new(0, max_id),
             model_max_length: tokenizer_config.and_then(|config| config.model_max_length),
             special_tokens,
@@ -248,7 +251,7 @@ impl HuggingFaceTokenizer {
             byte_fallback: false,
             normalization: None,
             pre_tokenizer: None,
-            supports_offsets: true,
+            supports_offsets: false,
             supports_token_type_ids: false,
             supports_browser: false,
         };
@@ -271,25 +274,19 @@ impl Tokenizer for HuggingFaceTokenizer {
         if input.return_offsets && !self.metadata.supports_offsets {
             return Err(TokenizerError::OffsetsUnsupported);
         }
-        let encoding = self
+        let encode_options =
+            EncodeOptions::default().with_add_special_tokens(input.add_special_tokens);
+        let encodings = self
             .inner
-            .encode(input.text.as_str(), input.add_special_tokens)
+            .encode(input.text.as_str(), &encode_options)
+            .wait()
             .map_err(|error| TokenizerError::BatchInputInvalid {
                 message: error.to_string(),
             })?;
-        let mut token_ids: Vec<u32> = encoding.get_ids().to_vec();
-        let mut offsets: Option<Vec<TokenOffset>> = input.return_offsets.then(|| {
-            encoding
-                .get_offsets()
-                .iter()
-                .map(|(start, end)| TokenOffset {
-                    byte_start: *start as u32,
-                    byte_end: *end as u32,
-                    char_start: Some(*start as u32),
-                    char_end: Some(*end as u32),
-                })
-                .collect()
-        });
+        let mut token_ids: Vec<u32> = encodings
+            .first()
+            .map(|encoding| encoding.ids().to_vec())
+            .unwrap_or_default();
 
         let limit = input
             .max_tokens
@@ -307,15 +304,9 @@ impl Tokenizer for HuggingFaceTokenizer {
                 TruncationPolicy::Left | TruncationPolicy::ClientPolicy => {
                     let drop = token_ids.len() - limit;
                     token_ids.drain(0..drop);
-                    if let Some(offsets) = &mut offsets {
-                        offsets.drain(0..drop);
-                    }
                 }
                 TruncationPolicy::Right | TruncationPolicy::ModelDefault => {
                     token_ids.truncate(limit);
-                    if let Some(offsets) = &mut offsets {
-                        offsets.truncate(limit);
-                    }
                 }
                 TruncationPolicy::Middle => {
                     let left = limit / 2;
@@ -324,11 +315,6 @@ impl Tokenizer for HuggingFaceTokenizer {
                     let mut truncated = token_ids[..left].to_vec();
                     truncated.extend_from_slice(&token_ids[tail_start..]);
                     token_ids = truncated;
-                    if let Some(offsets) = &mut offsets {
-                        let mut truncated = offsets[..left].to_vec();
-                        truncated.extend_from_slice(&offsets[tail_start..]);
-                        *offsets = truncated;
-                    }
                 }
             }
         }
@@ -338,7 +324,7 @@ impl Tokenizer for HuggingFaceTokenizer {
             attention_mask: Some(vec![1u8; token_ids.len()]),
             token_type_ids: None,
             token_ids,
-            offsets,
+            offsets: None,
             diagnostics: Vec::new(),
         })
     }
@@ -349,9 +335,11 @@ impl Tokenizer for HuggingFaceTokenizer {
                 return Err(TokenizerError::InvalidTokenId { token_id: *id });
             }
         }
+        let decode_options =
+            DecodeOptions::default().with_skip_special_tokens(input.skip_special_tokens);
         let text = self
             .inner
-            .decode(&input.token_ids, input.skip_special_tokens)
+            .decode(&input.token_ids, &decode_options)
             .map_err(|error| TokenizerError::InvalidUtf8 {
                 message: error.to_string(),
             })?;
