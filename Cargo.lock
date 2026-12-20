@@ -1093,7 +1093,7 @@ dependencies = [
 name = "magnetar-format-safetensors"
 version = "1.0.0"
 dependencies = [
- "magnetar-runtime",
+ "magnetar-model",
  "serde_json",
 ]
 
