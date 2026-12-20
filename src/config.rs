@@ -667,6 +667,7 @@ fn routed_experts(
     };
     let glm = raw.model_type.as_deref() == Some("glm4_moe_lite");
     let kimi = raw.model_type.as_deref() == Some("kimi_k2");
+    let deepseek_v3 = raw.model_type.as_deref() == Some("deepseek_v3");
     if kimi
         && (raw.scoring_func.as_deref() != Some("sigmoid")
             || raw.topk_method.as_deref() != Some("noaux_tc")
@@ -806,7 +807,8 @@ fn routed_experts(
             } else {
                 ExpertNormalization::Never
             })
-        } else if kimi {
+        } else if kimi || (deepseek_v3 && scoring == ExpertScoring::Sigmoid) {
+            // Both routers normalize only when more than one expert is selected.
             Some(if moe.normalize_top_k {
                 ExpertNormalization::MultipleExperts
             } else {
@@ -2800,11 +2802,62 @@ mod latent_attention_tests {
                 }),
                 routed_scaling_factor: 2.5,
                 selection_bias: true,
-                normalization: None,
+                normalization: Some(ExpertNormalization::MultipleExperts),
                 shared_expert_gated: false,
             })
         );
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn deepseek_v3_normalization_distinguishes_top_one_and_disabled() {
+        let path = format!(
+            "{}/testdata/deepseek/DeepSeek-V3.config.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        raw["num_experts_per_tok"] = serde_json::json!(1);
+        let top_one = parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(
+            top_one
+                .architecture_config
+                .expert_routing
+                .unwrap()
+                .normalization,
+            Some(ExpertNormalization::MultipleExperts)
+        );
+        raw["num_experts_per_tok"] = serde_json::json!(2);
+        raw["norm_topk_prob"] = serde_json::json!(false);
+        let disabled = parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(
+            disabled
+                .architecture_config
+                .expert_routing
+                .unwrap()
+                .normalization,
+            Some(ExpertNormalization::Never)
+        );
+        raw.as_object_mut().unwrap().remove("norm_topk_prob");
+        let absent = parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(
+            absent
+                .architecture_config
+                .expert_routing
+                .unwrap()
+                .normalization,
+            Some(ExpertNormalization::Never)
+        );
+        raw["scoring_func"] = serde_json::json!("softmax");
+        let softmax = parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(
+            softmax
+                .architecture_config
+                .expert_routing
+                .unwrap()
+                .normalization,
+            None
+        );
     }
 
     /// `transformers` 5 writes RoPE (YaRN included) under a flat
