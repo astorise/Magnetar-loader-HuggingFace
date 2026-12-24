@@ -854,6 +854,8 @@ pub struct NormalizedHfConfig {
     pub metadata: HfConfigMetadata,
     /// The supported block FP8 checkpoint convention, when declared.
     pub fp8: Option<crate::fp8::CheckpointBlockSpecV1>,
+    /// How a GPTQ checkpoint stores its zero-points.
+    pub gptq_zero_points: crate::gptq::ZeroPoints,
 }
 
 fn required<T>(value: Option<T>, field: &str) -> Result<T, ProductionIngestionError> {
@@ -1113,11 +1115,14 @@ pub fn parse(bytes: &[u8]) -> Result<NormalizedHfConfig, ProductionIngestionErro
         reason: format!("config.json is not valid JSON matching the expected shape: {error}"),
     };
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(shape_error)?;
-    let fp8 = crate::fp8::checkpoint_spec(value.get("quantization_config").or_else(|| {
+    let quantization_config = value.get("quantization_config").or_else(|| {
         value
             .get("text_config")
             .and_then(|text| text.get("quantization_config"))
-    }))?;
+    });
+    let fp8 = crate::fp8::checkpoint_spec(quantization_config)?;
+    let gptq_zero_points = crate::gptq::ZeroPoints::declared(quantization_config)?;
+    crate::awq::check_packing(quantization_config)?;
     // A multimodal bundle nests its text decoder's configuration under
     // `text_config`; the bundle's own `model_type` and `architectures` name
     // the checkpoint.
@@ -1556,6 +1561,7 @@ pub fn parse(bytes: &[u8]) -> Result<NormalizedHfConfig, ProductionIngestionErro
         architecture_config,
         metadata,
         fp8,
+        gptq_zero_points,
     })
 }
 

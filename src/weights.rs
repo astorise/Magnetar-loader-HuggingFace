@@ -565,9 +565,9 @@ pub(crate) fn dequantized_from(format: ModelQuantizationFormat) -> ModelQuantiza
 }
 
 /// Either a plain Safetensors payload source, or one wrapping it to
-/// dequantize (or, for a symmetric GPTQ projection, to rewrite as `Q4_0`
-/// blocks) GPTQ-quantized (`gptq.rs`), AWQ-quantized (`awq.rs`), or
-/// BitsAndBytes-quantized (`bnb.rs`) or block-FP8 (`fp8.rs`) projections on demand -- the one
+/// dequantize GPTQ-quantized (`gptq.rs`), AWQ-quantized (`awq.rs`),
+/// BitsAndBytes-quantized (`bnb.rs`) or block-FP8 (`fp8.rs`) projections on
+/// demand, or to rewrite as blocks the GPTQ and AWQ ones blocks hold -- the one
 /// caller (`discover_and_parse_weights`) picks the variant, so every
 /// other caller (`lib.rs::ingest`) just sees one
 /// [`ProductionArtifactPayloadSource`] regardless of which real bundle
@@ -598,8 +598,7 @@ impl WeightsPayloadSource {
     }
 
     /// Whether `identity` is a quantized projection, whose stored bytes are
-    /// not the ones served: it is dequantized on read, or a symmetric GPTQ
-    /// one rewritten as `Q4_0` blocks.
+    /// not the ones served: it is dequantized or rewritten as blocks on read.
     pub(crate) fn dequantizes(&self, identity: &str) -> bool {
         match self {
             Self::Plain(_) => false,
@@ -656,7 +655,7 @@ impl ProductionArtifactPayloadSource for WeightsPayloadSource {
 
 /// The tensor inventory, shard metadata (empty for the single-file case),
 /// the set of canonical names already in the Runtime's expected
-/// `[in_features, out_features]` orientation (GPTQ- or AWQ-dequantized
+/// `[in_features, out_features]` orientation (GPTQ or AWQ
 /// projections -- `weight_layout.rs`'s transpose must skip these), and a
 /// bounded payload source -- [`discover_and_parse_weights`]'s own return
 /// shape, named so its signature stays readable.
@@ -795,12 +794,13 @@ pub fn discover_and_parse_weights_with_fp8(
     source: &ProductionModelSource,
     fp8_spec: Option<crate::fp8::CheckpointBlockSpecV1>,
 ) -> Result<DiscoveredWeights, ProductionIngestionError> {
-    discover_and_parse_weights_for_model(source, fp8_spec, None)
+    discover_and_parse_weights_for_model(source, fp8_spec, Default::default(), None)
 }
 
 pub(crate) fn discover_and_parse_weights_for_model(
     source: &ProductionModelSource,
     fp8_spec: Option<crate::fp8::CheckpointBlockSpecV1>,
+    gptq_zero_points: crate::gptq::ZeroPoints,
     model: Option<(&str, u32)>,
 ) -> Result<DiscoveredWeights, ProductionIngestionError> {
     let RawSafetensors {
@@ -848,7 +848,8 @@ pub(crate) fn discover_and_parse_weights_for_model(
     // does not recognize those raw suffixes and would reject them). AWQ
     // detection runs second, over whatever `.qweight` tensors GPTQ left
     // untouched (no `.g_idx` sibling -- GPTQ's own disambiguating signal).
-    let gptq_projections = crate::gptq::extract_gptq_projections(&mut tensors, &payload_source)?;
+    let gptq_projections =
+        crate::gptq::extract_gptq_projections(&mut tensors, &payload_source, gptq_zero_points)?;
     let awq_projections = crate::awq::extract_awq_projections(&mut tensors)?;
     // BitsAndBytes detection is independent of GPTQ/AWQ (a real
     // `<prefix>.weight` tensor with a `<prefix>.weight.absmax` sibling --
@@ -1636,11 +1637,24 @@ mod tests {
             directory.path().to_path_buf(),
         );
         assert!(discover_and_parse_weights_with_fp8(&source, None).is_err());
-        let (tensors, _, _, _) =
-            discover_and_parse_weights_for_model(&source, None, Some(("kimi_k2", 1))).unwrap();
+        let (tensors, _, _, _) = discover_and_parse_weights_for_model(
+            &source,
+            None,
+            Default::default(),
+            Some(("kimi_k2", 1)),
+        )
+        .unwrap();
         assert_eq!(tensors.len(), 1);
         assert_eq!(tensors[0].name, "layers.0.mlp.up_proj");
-        assert!(discover_and_parse_weights_for_model(&source, None, Some(("kimi_k2", 0))).is_err());
+        assert!(
+            discover_and_parse_weights_for_model(
+                &source,
+                None,
+                Default::default(),
+                Some(("kimi_k2", 0))
+            )
+            .is_err()
+        );
     }
 
     #[test]

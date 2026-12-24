@@ -8,7 +8,10 @@ TBD - created by archiving change support-gptq-quantized-huggingface-ingestion. 
 The Hugging Face ingestor SHALL serve a 4-bit GPTQ-quantized projection (a raw tensor quadruple sharing one module prefix: `<prefix>.qweight`, `<prefix>.qzeros`, `<prefix>.scales`, `<prefix>.g_idx`) as one tensor of its already Runtime-oriented `[in_features, out_features]` logical shape, never as the four raw tensors, and SHALL keep it out of this ingestor's own `nn.Linear`-storage-convention transpose. The tensor SHALL be one of:
 
 - `Q4_0` blocks along the input dimension, declared with transposed storage, when the blocks hold the projection exactly: every zero-point is 8, and each 32 consecutive input channels are in one group. The codes and the `f16` scales SHALL be copied without a rounding, so that the blocks dequantize to the same `F32` values to the bit.
+- `Q4Zp` blocks, laid out and declared the same way, when each 32 consecutive input channels are in one group and not every zero-point is 8. Each block SHALL also hold its group's zero-point, and SHALL dequantize to the same `F32` values to the bit.
 - `F32`, dequantized, otherwise, whose quantization metadata names GPTQ as what was dequantized.
+
+The ingestor SHALL read the zero-points as the bundle's `quantization_config.checkpoint_format` stores them: less one, in four bits, so that a stored 15 is 0, for `gptq` or when no format is named; as they are for `gptq_v2`. Any other format named by a `gptq` bundle SHALL be rejected with an error that names it.
 
 A bit width other than 4, a scale that is not finite, and a projection whose bytes no longer match the form it was declared in SHALL be rejected with a structured error.
 
@@ -18,9 +21,20 @@ A bit width other than 4, a scale that is not finite, and a projection whose byt
 - **WHEN** its bundle is ingested
 - **THEN** the returned tensor declares `Q4` storage and the transposed layout, its payload is `in_features / 32` blocks of 18 bytes for each output channel, and Model Loading offers it to the Provider as a packed `Q4_0` weight
 
-#### Scenario: A GPTQ projection no Q4_0 block holds is dequantized
+#### Scenario: An asymmetric GPTQ projection stays packed
 
-- **WHEN** a GPTQ projection has a zero-point other than 8, a group that covers part of a block, input channels scattered over the groups, or a number of input channels that is not a multiple of 32
+- **GIVEN** a projection quantized with `sym: false`, `desc_act: false` and a `group_size` that is a multiple of 32
+- **WHEN** its bundle is ingested
+- **THEN** the returned tensor declares `Q4Zp` storage and the transposed layout, with no quantization metadata, its payload is `in_features / 32` blocks of 20 bytes for each output channel, and Model Loading offers it to the Provider as a packed `Q4Zp` weight
+
+#### Scenario: Both checkpoint formats give the same projection
+
+- **WHEN** the same projection is written as `gptq`, its zero-points stored less one, and as `gptq_v2`, its zero-points stored as they are
+- **THEN** both bundles give the same tensor, to the bit
+
+#### Scenario: A GPTQ projection no block holds is dequantized
+
+- **WHEN** a GPTQ projection has a group that covers part of a block, input channels scattered over the groups, or a number of input channels that is not a multiple of 32
 - **THEN** the returned tensor's storage dtype is `F32`, its quantization metadata names GPTQ, and reading its payload returns the dequantized values
 
 #### Scenario: A GPTQ projection is not transposed a second time
@@ -38,25 +52,41 @@ A bit width other than 4, a scale that is not finite, and a projection whose byt
 - **WHEN** a Hugging Face bundle's tensors are entirely unquantized
 - **THEN** ingestion proceeds normally, unaffected by GPTQ support existing for other bundles
 
-### Requirement: Hugging Face Ingestion Dequantizes Supported AWQ Projections
+### Requirement: Hugging Face Ingestion Serves Supported AWQ Projections
 
-The Hugging Face ingestor SHALL dequantize a 4-bit AWQ (GEMM-kernel) quantized projection (a raw tensor triple sharing one module prefix: `<prefix>.qweight`, `<prefix>.qzeros`, `<prefix>.scales`, with no `<prefix>.g_idx` sibling) to `F32`, at its already Runtime-oriented `[in_features, out_features]` logical shape, before that projection's shape/layout normalization (including this ingestor's own `nn.Linear`-storage-convention transpose) runs, and SHALL report that projection's dequantized `F32` storage dtype and byte size, and AWQ as the quantization that was undone, in the returned Model Artifact -- never the original packed values. A bit width other than 4 SHALL be rejected with a structured error rather than silently mis-decoded.
+The Hugging Face ingestor SHALL serve a 4-bit AWQ (GEMM-kernel) quantized projection (a raw tensor triple sharing one module prefix: `<prefix>.qweight`, `<prefix>.qzeros`, `<prefix>.scales`, with no `<prefix>.g_idx` sibling) as one tensor of its already Runtime-oriented `[in_features, out_features]` logical shape, never as the three raw tensors, and SHALL keep it out of this ingestor's own `nn.Linear`-storage-convention transpose. The tensor SHALL be one of:
 
-#### Scenario: An AWQ-quantized projection dequantizes before materialization
+- `Q4Zp` blocks along the input dimension, declared with transposed storage and no quantization metadata, when every group covers whole blocks of 32 input channels. The codes, zero-points and `f16` scales SHALL be copied without a rounding, so that the blocks dequantize to the same `F32` values to the bit.
+- `F32`, dequantized, otherwise, whose quantization metadata names AWQ as what was dequantized.
 
-- **WHEN** a Hugging Face bundle declares a projection as an AWQ-quantized `.qweight`/`.qzeros`/`.scales` triple with no `.g_idx` sibling
+The ingestor SHALL read the packing from the bundle's `quantization_config.version`: `gemm`, in any case, or none named. Any other version named by an `awq` bundle SHALL be rejected with an error that names it, since the tensors of a square projection have as many elements in the `gemv` layout. A bit width other than 4 and a scale that is not finite SHALL be rejected with a structured error.
+
+#### Scenario: An AWQ projection of whole-block groups stays packed
+
+- **GIVEN** an AWQ-quantized projection whose `group_size` is a multiple of 32
+- **WHEN** its bundle is ingested
+- **THEN** the returned tensor declares `Q4Zp` storage and the transposed layout, its payload is `in_features / 32` blocks of 20 bytes for each output channel, and Model Loading offers it to the Provider as a packed `Q4Zp` weight
+
+#### Scenario: An AWQ projection no block holds is dequantized
+
+- **WHEN** a Hugging Face bundle declares a projection as an AWQ-quantized `.qweight`/`.qzeros`/`.scales` triple with no `.g_idx` sibling, whose groups do not cover whole blocks
 - **THEN** the returned tensor's storage dtype is `F32`, its shape is `[in_features, out_features]`, its quantization metadata names AWQ, and reading its payload returns the real dequantized values
 
-#### Scenario: An AWQ-dequantized projection is not transposed a second time
+#### Scenario: Another AWQ packing is refused
+
+- **WHEN** a bundle's `quantization_config` declares `quant_method: awq` and `version: gemv`
+- **THEN** ingestion fails with an error that names `gemv`, before any tensor is read
+
+#### Scenario: An AWQ projection is not transposed a second time
 
 - **WHEN** an AWQ-quantized projection is also a name this ingestor's existing `nn.Linear`-storage-convention transpose would otherwise match
-- **THEN** dequantization's own already-correct `[in_features, out_features]` orientation is preserved, not swapped again
+- **THEN** its own already-correct `[in_features, out_features]` orientation is preserved, not swapped again
 
 #### Scenario: A GPTQ-quantized bundle is not misinterpreted as AWQ
 
 - **GIVEN** a `.qweight` tensor with a `.g_idx` sibling (GPTQ's own disambiguating signal)
 - **WHEN** the bundle is ingested
-- **THEN** it is dequantized as GPTQ, not AWQ, regardless of the two schemes' otherwise-identical `.qweight`/`.qzeros`/`.scales` naming
+- **THEN** it is read as GPTQ, not AWQ, regardless of the two schemes' otherwise-identical `.qweight`/`.qzeros`/`.scales` naming
 
 ---
 
@@ -72,12 +102,12 @@ The Hugging Face ingestor SHALL dequantize a 4-bit BitsAndBytes (NF4/FP4) quanti
 #### Scenario: A BitsAndBytes-dequantized projection still transposes normally
 
 - **WHEN** a BitsAndBytes-quantized projection is also a name this ingestor's existing `nn.Linear`-storage-convention transpose matches
-- **THEN** it is transposed the same way a plain, unquantized weight of the same name would be -- unlike a GPTQ- or AWQ-dequantized projection, which is excluded from that transpose
+- **THEN** it is transposed the same way a plain, unquantized weight of the same name would be -- unlike a GPTQ or AWQ projection, which is excluded from that transpose
 
 #### Scenario: A bundle with no quantized tensors of any supported scheme ingests unaffected
 
 - **WHEN** a Hugging Face bundle's tensors are entirely unquantized
-- **THEN** ingestion proceeds normally, unaffected by GPTQ/AWQ/BitsAndBytes dequantization support existing for other bundles
+- **THEN** ingestion proceeds normally, unaffected by GPTQ/AWQ/BitsAndBytes support existing for other bundles
 
 ### Requirement: Hugging Face Ingestion Derives A Layered Decoder's Packed Tensors
 
