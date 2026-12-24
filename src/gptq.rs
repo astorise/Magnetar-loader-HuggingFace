@@ -690,6 +690,66 @@ mod tests {
         ));
     }
 
+    /// Codes of 8, 3 or 2 bits: a word holds 4, 10 or 16 of them, so the rows of
+    /// `qweight` do not cover the input channels `g_idx` counts.
+    #[test]
+    fn a_projection_of_another_bit_width_is_refused_at_its_discovery() {
+        let prefix = "model.layers.0.self_attn.q_proj";
+        for rows in [16, 7, 4] {
+            let mut tensors: Vec<_> = [
+                ("qweight", vec![rows, 24]),
+                ("qzeros", vec![2, 3]),
+                ("scales", vec![2, 24]),
+                ("g_idx", vec![64]),
+            ]
+            .into_iter()
+            .map(|(suffix, shape)| raw_tensor(&format!("{prefix}.{suffix}"), shape))
+            .collect();
+            // No payload: the shapes alone are enough to refuse it.
+            let refused = extract_gptq_projections(&mut tensors, &Bytes(BTreeMap::new()), LESS_ONE);
+            let Err(ProductionIngestionError::UnsupportedFormat { reason }) = refused else {
+                panic!("{rows} rows of codes for 64 input channels must be refused: {refused:?}");
+            };
+            assert!(
+                reason.contains(&format!("packs {rows} rows for 64 input channels")),
+                "{reason}"
+            );
+        }
+    }
+
+    /// `g_idx`, `qzeros` and `scales` must describe the same groups.
+    #[test]
+    fn groups_that_disagree_are_refused() {
+        let refusal = |change: &dyn Fn(&mut [Vec<u8>; 4])| {
+            let mut projection = projection_of_64(8, 32);
+            change(&mut projection);
+            let [qweight, qzeros, scales, g_idx] = &projection;
+            match GptqTensors::parse(LESS_ONE, qweight, qzeros, scales, g_idx, 64, 24) {
+                Err(ProductionIngestionError::MalformedMetadata { reason }) => reason,
+                Err(other) => panic!("refused for another reason: {other:?}"),
+                Ok(_) => panic!("must be refused"),
+            }
+        };
+        let group = |channel: usize, group: i32| {
+            move |projection: &mut [Vec<u8>; 4]| {
+                projection[3][channel * 4..][..4].copy_from_slice(&group.to_le_bytes());
+            }
+        };
+        assert_eq!(refusal(&group(5, -1)), "g_idx[5] is negative");
+        assert!(refusal(&group(40, 2)).starts_with("g_idx[40]=2 names a group beyond the 2"));
+        assert_eq!(
+            refusal(&|projection| projection[3].truncate(63 * 4)),
+            "g_idx has 63 elements, expected in_features=64"
+        );
+        assert!(
+            refusal(&|projection| projection[1].truncate(5 * 4)).starts_with("qzeros has 5 i32")
+        );
+        // One group of zero-points for two groups of scales.
+        assert!(
+            refusal(&|projection| projection[1].truncate(3 * 4)).starts_with("scales has 48 f16")
+        );
+    }
+
     /// Codes, zero-points, scales and groups of a projection of 64 input
     /// channels in groups of `group_size`, and 24 output channels.
     fn projection_of_64(zero: i32, group_size: usize) -> [Vec<u8>; 4] {
