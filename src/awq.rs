@@ -34,7 +34,8 @@
 //! real `dequantize_gemm` applies no zero-point offset (`iweight -
 //! izeros` directly); confirmed against the same real checkpoint bytes.
 
-use magnetar_runtime::model::{ModelDType, ModelTensorMetadata};
+use crate::weights::dequantized_from;
+use magnetar_runtime::model::{ModelDType, ModelQuantizationFormat, ModelTensorMetadata};
 use magnetar_runtime::production_model_ingestion::{
     ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
 };
@@ -327,7 +328,7 @@ pub fn extract_awq_projections(
             shard: None,
             offset_bytes: Some(0),
             size_bytes: Some(in_features * out_features * 4),
-            quantization: None,
+            quantization: Some(dequantized_from(ModelQuantizationFormat::Awq)),
             expected_compute_dtype: None,
             digest: None,
         });
