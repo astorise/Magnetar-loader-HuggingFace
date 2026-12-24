@@ -39,7 +39,8 @@
 //! checkpoint` (this module's own test) ports that verification into a
 //! real, checked-in fixture-backed test.
 
-use magnetar_runtime::model::{ModelDType, ModelTensorMetadata};
+use crate::weights::dequantized_from;
+use magnetar_runtime::model::{ModelDType, ModelQuantizationFormat, ModelTensorMetadata};
 use magnetar_runtime::packed_weight::TRANSPOSED_STORAGE_LAYOUT;
 use magnetar_runtime::production_model_ingestion::{
     ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
@@ -469,15 +470,21 @@ pub fn extract_gptq_projections(
                 && tensor.name != scales_name
                 && tensor.name != gidx_name
         });
-        let (storage_dtype, layout, size_bytes) = if symmetric_blocks {
+        let (storage_dtype, layout, size_bytes, quantization) = if symmetric_blocks {
             let blocks = in_features / Q8_0_BLOCK_ELEMENTS * out_features;
             (
                 ModelDType::Q4,
                 Some(TRANSPOSED_STORAGE_LAYOUT.to_string()),
                 blocks * Q4_0_BLOCK_BYTES,
+                None,
             )
         } else {
-            (ModelDType::F32, None, in_features * out_features * 4)
+            (
+                ModelDType::F32,
+                None,
+                in_features * out_features * 4,
+                Some(dequantized_from(ModelQuantizationFormat::Gptq)),
+            )
         };
         tensors.push(ModelTensorMetadata {
             name: format!("{prefix}.weight"),
@@ -487,7 +494,7 @@ pub fn extract_gptq_projections(
             shard: None,
             offset_bytes: Some(0),
             size_bytes: Some(size_bytes),
-            quantization: None,
+            quantization,
             expected_compute_dtype: None,
             digest: None,
         });

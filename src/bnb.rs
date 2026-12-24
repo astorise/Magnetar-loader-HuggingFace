@@ -39,7 +39,8 @@
 //! so a BitsAndBytes-dequantized projection SHALL still go through this
 //! crate's existing projection-weight transpose, unlike a GPTQ/AWQ one.
 
-use magnetar_runtime::model::{ModelDType, ModelTensorMetadata};
+use crate::weights::dequantized_from;
+use magnetar_runtime::model::{ModelDType, ModelQuantizationFormat, ModelTensorMetadata};
 use magnetar_runtime::production_model_ingestion::{
     ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
 };
@@ -412,7 +413,7 @@ pub fn extract_bnb_projections(
         weight_tensor.shape = vec![out_features, in_features];
         weight_tensor.storage_dtype = ModelDType::F32;
         weight_tensor.size_bytes = Some(out_features * in_features * 4);
-        weight_tensor.quantization = None;
+        weight_tensor.quantization = Some(dequantized_from(ModelQuantizationFormat::BitsAndBytes));
         weight_tensor.digest = None;
     }
     Ok(projections)

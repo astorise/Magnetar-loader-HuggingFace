@@ -8,7 +8,7 @@ TBD - created by archiving change support-gptq-quantized-huggingface-ingestion. 
 The Hugging Face ingestor SHALL serve a 4-bit GPTQ-quantized projection (a raw tensor quadruple sharing one module prefix: `<prefix>.qweight`, `<prefix>.qzeros`, `<prefix>.scales`, `<prefix>.g_idx`) as one tensor of its already Runtime-oriented `[in_features, out_features]` logical shape, never as the four raw tensors, and SHALL keep it out of this ingestor's own `nn.Linear`-storage-convention transpose. The tensor SHALL be one of:
 
 - `Q4_0` blocks along the input dimension, declared with transposed storage, when the blocks hold the projection exactly: every zero-point is 8, and each 32 consecutive input channels are in one group. The codes and the `f16` scales SHALL be copied without a rounding, so that the blocks dequantize to the same `F32` values to the bit.
-- `F32`, dequantized, otherwise, with no quantization metadata.
+- `F32`, dequantized, otherwise, whose quantization metadata names GPTQ as what was dequantized.
 
 A bit width other than 4, a scale that is not finite, and a projection whose bytes no longer match the form it was declared in SHALL be rejected with a structured error.
 
@@ -21,7 +21,7 @@ A bit width other than 4, a scale that is not finite, and a projection whose byt
 #### Scenario: A GPTQ projection no Q4_0 block holds is dequantized
 
 - **WHEN** a GPTQ projection has a zero-point other than 8, a group that covers part of a block, input channels scattered over the groups, or a number of input channels that is not a multiple of 32
-- **THEN** the returned tensor's storage dtype is `F32`, it carries no quantization metadata, and reading its payload returns the dequantized values
+- **THEN** the returned tensor's storage dtype is `F32`, its quantization metadata names GPTQ, and reading its payload returns the dequantized values
 
 #### Scenario: A GPTQ projection is not transposed a second time
 
@@ -40,12 +40,12 @@ A bit width other than 4, a scale that is not finite, and a projection whose byt
 
 ### Requirement: Hugging Face Ingestion Dequantizes Supported AWQ Projections
 
-The Hugging Face ingestor SHALL dequantize a 4-bit AWQ (GEMM-kernel) quantized projection (a raw tensor triple sharing one module prefix: `<prefix>.qweight`, `<prefix>.qzeros`, `<prefix>.scales`, with no `<prefix>.g_idx` sibling) to `F32`, at its already Runtime-oriented `[in_features, out_features]` logical shape, before that projection's shape/layout normalization (including this ingestor's own `nn.Linear`-storage-convention transpose) runs, and SHALL report that projection's dequantized `F32` storage dtype, byte size, and absence of quantization metadata in the returned Model Artifact -- never the original packed values. A bit width other than 4 SHALL be rejected with a structured error rather than silently mis-decoded.
+The Hugging Face ingestor SHALL dequantize a 4-bit AWQ (GEMM-kernel) quantized projection (a raw tensor triple sharing one module prefix: `<prefix>.qweight`, `<prefix>.qzeros`, `<prefix>.scales`, with no `<prefix>.g_idx` sibling) to `F32`, at its already Runtime-oriented `[in_features, out_features]` logical shape, before that projection's shape/layout normalization (including this ingestor's own `nn.Linear`-storage-convention transpose) runs, and SHALL report that projection's dequantized `F32` storage dtype and byte size, and AWQ as the quantization that was undone, in the returned Model Artifact -- never the original packed values. A bit width other than 4 SHALL be rejected with a structured error rather than silently mis-decoded.
 
 #### Scenario: An AWQ-quantized projection dequantizes before materialization
 
 - **WHEN** a Hugging Face bundle declares a projection as an AWQ-quantized `.qweight`/`.qzeros`/`.scales` triple with no `.g_idx` sibling
-- **THEN** the returned tensor's storage dtype is `F32`, its shape is `[in_features, out_features]`, it carries no quantization metadata, and reading its payload returns the real dequantized values
+- **THEN** the returned tensor's storage dtype is `F32`, its shape is `[in_features, out_features]`, its quantization metadata names AWQ, and reading its payload returns the real dequantized values
 
 #### Scenario: An AWQ-dequantized projection is not transposed a second time
 
@@ -62,12 +62,12 @@ The Hugging Face ingestor SHALL dequantize a 4-bit AWQ (GEMM-kernel) quantized p
 
 ### Requirement: Hugging Face Ingestion Dequantizes Supported BitsAndBytes Projections
 
-The Hugging Face ingestor SHALL dequantize a 4-bit BitsAndBytes (NF4/FP4) quantized projection -- identified by a `<prefix>.weight` tensor with a `<prefix>.weight.absmax` sibling, and a real `<prefix>.weight.quant_state.bitsandbytes__nf4` JSON blob declaring the projection's true logical shape and block size(s) -- to `F32`, at its real `[out_features, in_features]` logical shape (`nn.Linear`'s own storage convention), before that projection's shape/layout normalization runs, and SHALL report that projection's dequantized `F32` storage dtype, byte size, and absence of quantization metadata in the returned Model Artifact. A codebook other than 16 values (i.e. not 4-bit) SHALL be rejected with a structured error rather than silently mis-decoded. Both single-level and double-quantized (`absmax` itself quantized) encodings SHALL be supported.
+The Hugging Face ingestor SHALL dequantize a 4-bit BitsAndBytes (NF4/FP4) quantized projection -- identified by a `<prefix>.weight` tensor with a `<prefix>.weight.absmax` sibling, and a real `<prefix>.weight.quant_state.bitsandbytes__nf4` JSON blob declaring the projection's true logical shape and block size(s) -- to `F32`, at its real `[out_features, in_features]` logical shape (`nn.Linear`'s own storage convention), before that projection's shape/layout normalization runs, and SHALL report that projection's dequantized `F32` storage dtype and byte size, and BitsAndBytes as the quantization that was undone, in the returned Model Artifact. A codebook other than 16 values (i.e. not 4-bit) SHALL be rejected with a structured error rather than silently mis-decoded. Both single-level and double-quantized (`absmax` itself quantized) encodings SHALL be supported.
 
 #### Scenario: A BitsAndBytes-quantized projection dequantizes before materialization
 
 - **WHEN** a Hugging Face bundle declares a projection as a BitsAndBytes-quantized `.weight` tensor with an `.absmax` sibling and a real `quant_state` JSON blob
-- **THEN** the returned tensor's storage dtype is `F32`, its shape matches the real logical shape the `quant_state` blob declares, it carries no quantization metadata, and reading its payload returns the real dequantized values
+- **THEN** the returned tensor's storage dtype is `F32`, its shape matches the real logical shape the `quant_state` blob declares, its quantization metadata names BitsAndBytes, and reading its payload returns the real dequantized values
 
 #### Scenario: A BitsAndBytes-dequantized projection still transposes normally
 

@@ -8,7 +8,8 @@
 
 use crate::mapping::{FileMapping, verify_digest};
 use magnetar_runtime::model::{
-    ModelDType, ModelDigest, ModelShard, ModelShardId, ModelTensorMetadata,
+    ModelDType, ModelDigest, ModelQuantization, ModelQuantizationFormat, ModelShard, ModelShardId,
+    ModelTensorMetadata,
 };
 use magnetar_runtime::production_model_ingestion::{
     MappedPayload, ProductionArtifactPayloadSource, ProductionIngestionError,
@@ -546,6 +547,21 @@ fn parse_shard_file(
         start,
         file_length,
     ))
+}
+
+/// The quantization of a tensor served as its dequantized `F32` values:
+/// the Runtime records it, so that they do not pass for the artifact's.
+pub(crate) fn dequantized_from(format: ModelQuantizationFormat) -> ModelQuantization {
+    ModelQuantization {
+        format,
+        group_size: None,
+        block_size: None,
+        scale_dtype: None,
+        zero_point_dtype: None,
+        per_channel: false,
+        workspace_bytes: None,
+        required_capabilities: Vec::new(),
+    }
 }
 
 /// Either a plain Safetensors payload source, or one wrapping it to

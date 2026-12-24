@@ -405,7 +405,7 @@ impl ProductionModelArtifactIngestor for HuggingFaceIngestor {
 mod tests {
     use super::*;
     use magnetar_runtime::ModelArtifactSource;
-    use magnetar_runtime::model::{ModelTensorMetadata, ModelTrustStore};
+    use magnetar_runtime::model::{ModelQuantizationFormat, ModelTensorMetadata, ModelTrustStore};
     use std::io::Write;
 
     fn qwen2_config_bytes() -> Vec<u8> {
@@ -779,6 +779,10 @@ mod tests {
              the transpose exclusion must have kept this from being swapped a second time"
         );
         assert_eq!(q_proj.storage_dtype, ModelDType::F32);
+        assert_eq!(
+            q_proj.quantization,
+            Some(weights::dequantized_from(ModelQuantizationFormat::Gptq))
+        );
 
         let bytes = read_whole(&result, q_proj);
         let values: Vec<f32> = bytes
@@ -814,6 +818,7 @@ mod tests {
         let q_proj = gptq_projection_of(&result);
         assert_eq!(q_proj.shape, vec![32, 32]);
         assert_eq!(q_proj.storage_dtype, ModelDType::Q4);
+        assert_eq!(q_proj.quantization, None, "nothing was dequantized");
         let bytes = read_whole(&result, q_proj);
         let packed = model_loading::packed_weight_from_raw_bytes(q_proj, &bytes)
             .expect("the blocks fit the declared shape")
@@ -1112,6 +1117,10 @@ mod tests {
              the transpose exclusion must have kept this from being swapped a second time"
         );
         assert_eq!(q_proj.storage_dtype, ModelDType::F32);
+        assert_eq!(
+            q_proj.quantization,
+            Some(weights::dequantized_from(ModelQuantizationFormat::Awq))
+        );
         assert!(
             !result
                 .manifest
@@ -1303,6 +1312,12 @@ mod tests {
             .expect("the BnB projection is present under its canonical name");
         assert_eq!(q_proj.shape, vec![8, 8]);
         assert_eq!(q_proj.storage_dtype, ModelDType::F32);
+        assert_eq!(
+            q_proj.quantization,
+            Some(weights::dequantized_from(
+                ModelQuantizationFormat::BitsAndBytes
+            ))
+        );
         assert!(
             !result
                 .manifest
