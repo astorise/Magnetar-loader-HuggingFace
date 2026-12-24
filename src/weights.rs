@@ -549,7 +549,8 @@ fn parse_shard_file(
 }
 
 /// Either a plain Safetensors payload source, or one wrapping it to
-/// dequantize GPTQ-quantized (`gptq.rs`), AWQ-quantized (`awq.rs`), or
+/// dequantize (or, for a symmetric GPTQ projection, to rewrite as `Q4_0`
+/// blocks) GPTQ-quantized (`gptq.rs`), AWQ-quantized (`awq.rs`), or
 /// BitsAndBytes-quantized (`bnb.rs`) or block-FP8 (`fp8.rs`) projections on demand -- the one
 /// caller (`discover_and_parse_weights`) picks the variant, so every
 /// other caller (`lib.rs::ingest`) just sees one
@@ -561,7 +562,7 @@ fn parse_shard_file(
 #[derive(Debug)]
 pub enum WeightsPayloadSource {
     Plain(SafetensorsPayloadSource),
-    Gptq(crate::gptq::GptqDequantizingPayloadSource<SafetensorsPayloadSource>),
+    Gptq(crate::gptq::GptqPayloadSource<SafetensorsPayloadSource>),
     Awq(crate::awq::AwqDequantizingPayloadSource<SafetensorsPayloadSource>),
     Bnb(crate::bnb::BnbDequantizingPayloadSource<SafetensorsPayloadSource>),
     Fp8(crate::fp8::DequantizingPayloadSource<SafetensorsPayloadSource>),
@@ -581,7 +582,8 @@ impl WeightsPayloadSource {
     }
 
     /// Whether `identity` is a quantized projection, whose stored bytes are
-    /// not its values: it is dequantized on read.
+    /// not the ones served: it is dequantized on read, or a symmetric GPTQ
+    /// one rewritten as `Q4_0` blocks.
     pub(crate) fn dequantizes(&self, identity: &str) -> bool {
         match self {
             Self::Plain(_) => false,
@@ -624,7 +626,7 @@ impl ProductionArtifactPayloadSource for WeightsPayloadSource {
     }
 
     /// A tensor stored as it is read is mapped; a quantized projection is
-    /// dequantized on read, so it has no bytes to map.
+    /// converted on read, so it has no bytes to map.
     fn map_payload(
         &self,
         range: &ProductionPayloadRange,
@@ -830,7 +832,7 @@ pub(crate) fn discover_and_parse_weights_for_model(
     // does not recognize those raw suffixes and would reject them). AWQ
     // detection runs second, over whatever `.qweight` tensors GPTQ left
     // untouched (no `.g_idx` sibling -- GPTQ's own disambiguating signal).
-    let gptq_projections = crate::gptq::extract_gptq_projections(&mut tensors)?;
+    let gptq_projections = crate::gptq::extract_gptq_projections(&mut tensors, &payload_source)?;
     let awq_projections = crate::awq::extract_awq_projections(&mut tensors)?;
     // BitsAndBytes detection is independent of GPTQ/AWQ (a real
     // `<prefix>.weight` tensor with a `<prefix>.weight.absmax` sibling --
@@ -891,7 +893,7 @@ pub(crate) fn discover_and_parse_weights_for_model(
     // the packed weight tensor itself (which *is* still present in
     // `tensors`, relocated to its canonical key like any other tensor) --
     // still keyed by their real raw names.
-    // `GptqDequantizingPayloadSource`/`AwqDequantizingPayloadSource`/
+    // `GptqPayloadSource`/`AwqDequantizingPayloadSource`/
     // `BnbDequantizingPayloadSource` read them by those raw identities, so
     // they must survive into the final map alongside the newly
     // canonical-keyed ones -- `extend`, not an overwriting assignment,
@@ -900,9 +902,10 @@ pub(crate) fn discover_and_parse_weights_for_model(
     // own end-to-end GPTQ ingestion test, not merely a theoretical risk).
     payload_source.locations.extend(renamed_locations);
 
-    // GPTQ/AWQ dequantize directly to the Runtime's expected
-    // `[in_features, out_features]` orientation and so must be *excluded*
-    // from `weight_layout.rs`'s transpose; BnB dequantizes to `nn.
+    // GPTQ/AWQ projections are served in the Runtime's expected
+    // `[in_features, out_features]` orientation, or as blocks that declare
+    // their transposed storage, and so must be *excluded* from
+    // `weight_layout.rs`'s transpose; BnB dequantizes to `nn.
     // Linear`'s own `[out_features, in_features]` storage convention (see
     // `bnb.rs`'s own doc comment) and so must still go through it like
     // any plain weight -- `bnb_projections`' own canonical names are
@@ -918,7 +921,7 @@ pub(crate) fn discover_and_parse_weights_for_model(
         .map(str::to_string)
         .collect();
     let payload_source = if !gptq_projections.is_empty() {
-        WeightsPayloadSource::Gptq(crate::gptq::GptqDequantizingPayloadSource::new(
+        WeightsPayloadSource::Gptq(crate::gptq::GptqPayloadSource::new(
             payload_source,
             gptq_projections,
         ))

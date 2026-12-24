@@ -3,29 +3,40 @@
 ## Purpose
 TBD - created by archiving change support-gptq-quantized-huggingface-ingestion. Update Purpose after archive.
 ## Requirements
-### Requirement: Hugging Face Ingestion Dequantizes Supported GPTQ Projections
+### Requirement: Hugging Face Ingestion Serves Supported GPTQ Projections
 
-The Hugging Face ingestor SHALL dequantize a 4-bit GPTQ-quantized projection (a raw tensor quadruple sharing one module prefix: `<prefix>.qweight`, `<prefix>.qzeros`, `<prefix>.scales`, `<prefix>.g_idx`) to `F32`, at its already Runtime-oriented `[in_features, out_features]` logical shape, before that projection's shape/layout normalization (including this ingestor's own `nn.Linear`-storage-convention transpose) runs, and SHALL report that projection's dequantized `F32` storage dtype, byte size, and absence of quantization metadata in the returned Model Artifact -- never the original packed values. A bit width other than 4 SHALL be rejected with a structured error rather than silently mis-decoded.
+The Hugging Face ingestor SHALL serve a 4-bit GPTQ-quantized projection (a raw tensor quadruple sharing one module prefix: `<prefix>.qweight`, `<prefix>.qzeros`, `<prefix>.scales`, `<prefix>.g_idx`) as one tensor of its already Runtime-oriented `[in_features, out_features]` logical shape, never as the four raw tensors, and SHALL keep it out of this ingestor's own `nn.Linear`-storage-convention transpose. The tensor SHALL be one of:
 
-#### Scenario: A GPTQ-quantized projection dequantizes before materialization
+- `Q4_0` blocks along the input dimension, declared with transposed storage, when the blocks hold the projection exactly: every zero-point is 8, and each 32 consecutive input channels are in one group. The codes and the `f16` scales SHALL be copied without a rounding, so that the blocks dequantize to the same `F32` values to the bit.
+- `F32`, dequantized, otherwise, with no quantization metadata.
 
-- **WHEN** a Hugging Face bundle declares a projection as a GPTQ-quantized tensor quadruple
-- **THEN** the returned tensor's storage dtype is `F32`, its shape is `[in_features, out_features]`, it carries no quantization metadata, and reading its payload returns the real dequantized values
+A bit width other than 4, a scale that is not finite, and a projection whose bytes no longer match the form it was declared in SHALL be rejected with a structured error.
 
-#### Scenario: A GPTQ-dequantized projection is not transposed a second time
+#### Scenario: A symmetric GPTQ projection stays packed
+
+- **GIVEN** a projection quantized with `sym: true`, `desc_act: false` and a `group_size` that is a multiple of 32
+- **WHEN** its bundle is ingested
+- **THEN** the returned tensor declares `Q4` storage and the transposed layout, its payload is `in_features / 32` blocks of 18 bytes for each output channel, and Model Loading offers it to the Provider as a packed `Q4_0` weight
+
+#### Scenario: A GPTQ projection no Q4_0 block holds is dequantized
+
+- **WHEN** a GPTQ projection has a zero-point other than 8, a group that covers part of a block, input channels scattered over the groups, or a number of input channels that is not a multiple of 32
+- **THEN** the returned tensor's storage dtype is `F32`, it carries no quantization metadata, and reading its payload returns the dequantized values
+
+#### Scenario: A GPTQ projection is not transposed a second time
 
 - **WHEN** a GPTQ-quantized projection is also a name this ingestor's existing `nn.Linear`-storage-convention transpose would otherwise match
-- **THEN** dequantization's own already-correct `[in_features, out_features]` orientation is preserved, not swapped again
+- **THEN** its own already-correct `[in_features, out_features]` orientation is preserved, not swapped again
 
 #### Scenario: An unsupported GPTQ bit width fails closed
 
 - **WHEN** a GPTQ-quantized projection's declared packing implies a bit width other than 4
-- **THEN** ingestion fails with a structured error naming the unsupported bit width, rather than producing silently incorrect dequantized values
+- **THEN** ingestion fails with a structured error naming the unsupported bit width, rather than producing silently incorrect values
 
 #### Scenario: A bundle with no GPTQ tensors ingests unaffected
 
 - **WHEN** a Hugging Face bundle's tensors are entirely unquantized
-- **THEN** ingestion proceeds normally, unaffected by GPTQ dequantization support existing for other bundles
+- **THEN** ingestion proceeds normally, unaffected by GPTQ support existing for other bundles
 
 ### Requirement: Hugging Face Ingestion Dequantizes Supported AWQ Projections
 
