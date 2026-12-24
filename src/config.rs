@@ -1122,6 +1122,7 @@ pub fn parse(bytes: &[u8]) -> Result<NormalizedHfConfig, ProductionIngestionErro
     });
     let fp8 = crate::fp8::checkpoint_spec(quantization_config)?;
     let gptq_zero_points = crate::gptq::ZeroPoints::declared(quantization_config)?;
+    crate::awq::check_packing(quantization_config)?;
     // A multimodal bundle nests its text decoder's configuration under
     // `text_config`; the bundle's own `model_type` and `architectures` name
     // the checkpoint.

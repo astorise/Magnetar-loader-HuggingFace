@@ -60,6 +60,34 @@ const PACK_FACTOR: u64 = 8;
 /// 8-wide block -- not `k` itself, unlike GPTQ's plain sequential packing.
 const AWQ_REVERSE_ORDER: [u64; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
 
+/// Refuses an AWQ bundle packed in another layout than GEMM's. GEMV stores
+/// each projection the other way round, and the tensors of a square one have
+/// as many elements in both: their shapes cannot tell them apart.
+pub(crate) fn check_packing(
+    quantization_config: Option<&serde_json::Value>,
+) -> Result<(), ProductionIngestionError> {
+    let field = |name: &str| quantization_config?.get(name);
+    if field("quant_method").and_then(serde_json::Value::as_str) != Some("awq") {
+        return Ok(());
+    }
+    let refused = |what: String| {
+        Err(ProductionIngestionError::UnsupportedFormat {
+            reason: format!("AWQ {what} is not supported"),
+        })
+    };
+    // AutoAWQ writes GEMM when nothing is asked, and lowercases what it reads.
+    match field("version").and_then(serde_json::Value::as_str) {
+        Some(version) if !version.eq_ignore_ascii_case("gemm") => {
+            return refused(format!("version '{version}'"));
+        }
+        _ => {}
+    }
+    match field("bits").and_then(serde_json::Value::as_u64) {
+        Some(bits) if bits != 4 => refused(format!("in {bits} bits")),
+        _ => Ok(()),
+    }
+}
+
 /// The three raw tensors of one projection, checked against each other.
 struct AwqTensors {
     qweight: Vec<i32>,
@@ -421,6 +449,35 @@ mod tests {
     use crate::q4_blocks::assert_q4_zp_blocks_hold;
     use magnetar_runtime::model::ModelDType;
     use magnetar_runtime::packed_weight::TRANSPOSED_STORAGE_LAYOUT;
+
+    #[test]
+    fn only_the_gemm_packing_in_4_bits_is_read() {
+        let check = |config| check_packing(Some(&config));
+        for config in [
+            serde_json::json!({"quant_method": "awq", "version": "gemm", "bits": 4}),
+            serde_json::json!({"quant_method": "awq", "version": "GEMM"}),
+            serde_json::json!({"quant_method": "awq", "version": null}),
+            serde_json::json!({"quant_method": "awq"}),
+            // Another method's fields are not this module's to read.
+            serde_json::json!({"quant_method": "gptq", "version": "gemv", "bits": 8}),
+        ] {
+            assert!(check(config.clone()).is_ok(), "{config}");
+        }
+        assert!(check_packing(None).is_ok());
+        for (config, named) in [
+            (
+                serde_json::json!({"quant_method": "awq", "version": "gemv"}),
+                "'gemv'",
+            ),
+            (
+                serde_json::json!({"quant_method": "awq", "version": "gemm", "bits": 8}),
+                "8 bits",
+            ),
+        ] {
+            let error = check(config).unwrap_err().to_string();
+            assert!(error.contains(named), "{error}");
+        }
+    }
 
     fn pack_i32(nibbles_in_awq_order: &[i32; 8]) -> i32 {
         // Packs 8 semantic column values (already in real column order

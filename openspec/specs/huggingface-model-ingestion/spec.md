@@ -59,7 +59,7 @@ The Hugging Face ingestor SHALL serve a 4-bit AWQ (GEMM-kernel) quantized projec
 - `Q4Zp` blocks along the input dimension, declared with transposed storage and no quantization metadata, when every group covers whole blocks of 32 input channels. The codes, zero-points and `f16` scales SHALL be copied without a rounding, so that the blocks dequantize to the same `F32` values to the bit.
 - `F32`, dequantized, otherwise, whose quantization metadata names AWQ as what was dequantized.
 
-A bit width other than 4 and a scale that is not finite SHALL be rejected with a structured error.
+The ingestor SHALL read the packing from the bundle's `quantization_config.version`: `gemm`, in any case, or none named. Any other version named by an `awq` bundle SHALL be rejected with an error that names it, since the tensors of a square projection have as many elements in the `gemv` layout. A bit width other than 4 and a scale that is not finite SHALL be rejected with a structured error.
 
 #### Scenario: An AWQ projection of whole-block groups stays packed
 
@@ -71,6 +71,11 @@ A bit width other than 4 and a scale that is not finite SHALL be rejected with a
 
 - **WHEN** a Hugging Face bundle declares a projection as an AWQ-quantized `.qweight`/`.qzeros`/`.scales` triple with no `.g_idx` sibling, whose groups do not cover whole blocks
 - **THEN** the returned tensor's storage dtype is `F32`, its shape is `[in_features, out_features]`, its quantization metadata names AWQ, and reading its payload returns the real dequantized values
+
+#### Scenario: Another AWQ packing is refused
+
+- **WHEN** a bundle's `quantization_config` declares `quant_method: awq` and `version: gemv`
+- **THEN** ingestion fails with an error that names `gemv`, before any tensor is read
 
 #### Scenario: An AWQ projection is not transposed a second time
 

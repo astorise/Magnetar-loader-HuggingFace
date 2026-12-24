@@ -1049,6 +1049,19 @@ mod tests {
     }
 
     #[test]
+    fn an_awq_bundle_of_another_packing_is_refused() {
+        let mut config: serde_json::Value = serde_json::from_slice(&qwen2_config_bytes()).unwrap();
+        let mut parse = |version: &str| {
+            config["quantization_config"] =
+                serde_json::json!({"quant_method": "awq", "version": version, "bits": 4});
+            crate::config::parse(&serde_json::to_vec(&config).unwrap())
+        };
+        assert!(parse("gemm").is_ok());
+        let error = parse("gemv").unwrap_err().to_string();
+        assert!(error.contains("'gemv'"), "{error}");
+    }
+
+    #[test]
     fn an_asymmetric_gptq_projection_is_offered_packed() {
         let (_dir, result) = ingest_a_gptq_bundle(32, 5);
         assert_offered_as_q4_zp(gptq_projection_of(&result), &result, |i, _| {
