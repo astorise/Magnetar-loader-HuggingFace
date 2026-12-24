@@ -68,8 +68,8 @@ pub(crate) fn is_transposed_projection(canonical_name: &str) -> bool {
 /// digest was declared" precedent, not "no content required".
 ///
 /// `already_oriented` names tensors this transpose must skip even though
-/// their canonical name matches a projection -- a GPTQ-dequantized
-/// projection (`gptq.rs`) is already `[in_features, out_features]` by
+/// their canonical name matches a projection -- a GPTQ projection
+/// (`gptq.rs`) is already `[in_features, out_features]` by
 /// construction (GPTQ's own `qweight` packs the input dimension first),
 /// so swapping its declared shape a second time would be wrong, not
 /// redundant.
@@ -121,7 +121,7 @@ impl<S> TransposingPayloadSource<S> {
     /// separately. `already_oriented` is the same exclusion set
     /// `swap_declared_projection_shapes` takes -- a tensor named in it is
     /// never transposed here either, keeping the declared shape and the
-    /// actual bytes consistent for a GPTQ-dequantized projection.
+    /// actual bytes consistent for a GPTQ or AWQ projection.
     pub fn new(
         inner: S,
         tensors: &[ModelTensorMetadata],

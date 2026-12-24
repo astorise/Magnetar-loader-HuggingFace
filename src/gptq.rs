@@ -1,4 +1,4 @@
-//! GPTQ 4-bit weights: kept as `Q4_0` blocks when they are one, and
+//! GPTQ 4-bit weights: kept as 4-bit blocks when blocks hold them, and
 //! dequantized otherwise.
 //!
 //! A real GPTQ-quantized Hugging Face checkpoint replaces each quantized
@@ -8,19 +8,24 @@
 //! zero-points), `<prefix>.scales` (per-group `f16` scales), and
 //! `<prefix>.g_idx` (each input channel's real quantization group index).
 //! This module serves those four raw tensors as one logical tensor, in one
-//! of two forms:
+//! of three forms:
 //!
 //! - **`Q4_0` blocks** (`execute-direct-quantized-weights`, B04). A symmetric
 //!   projection's values are `scale * (code - 8)`, with an `f16` scale per
 //!   group: exactly what a GGUF `Q4_0` block of 32 values holds. When every
-//!   zero-point is 8 and a group covers whole blocks (a `group_size` that is
-//!   a multiple of 32, channels in order), the codes and scales are
-//!   rewritten as `Q4_0` blocks, without a rounding: 4.5 bits a value, which
-//!   Providers compute from directly.
-//! - **`F32`**, dequantized, for any other projection (`sym: false`, or
-//!   `desc_act: true` with its scattered groups): no block holds it.
+//!   zero-point is 8 and each block's 32 input channels are in one group (a
+//!   `group_size` that is a multiple of 32, channels in order), the codes and
+//!   scales are rewritten as `Q4_0` blocks, without a rounding: 4.5 bits a
+//!   value, which Providers compute from directly.
+//! - **`Q4Zp` blocks**, when groups cover whole blocks the same way but the
+//!   zero-points are not all 8: `scale * (code - zero)`, the block also
+//!   holding the group's zero-point (the stored one plus one, 1 to 16), in 5
+//!   bits a value.
+//! - **`F32`**, dequantized, for any other projection (`desc_act: true` with
+//!   its scattered groups, a group that covers part of a block): no block
+//!   holds it.
 //!
-//! Both are at the Runtime's `[in_features, out_features]` shape. The blocks
+//! All are at the Runtime's `[in_features, out_features]` shape. The blocks
 //! run along the input dimension, so they declare transposed storage, as a
 //! quantized GGUF projection does. The `F32` values are already in that
 //! orientation, since GPTQ's own `qweight` packs the *input* dimension first
@@ -39,13 +44,14 @@
 //! checkpoint` (this module's own test) ports that verification into a
 //! real, checked-in fixture-backed test.
 
-use crate::weights::dequantized_from;
-use magnetar_runtime::model::{ModelDType, ModelQuantizationFormat, ModelTensorMetadata};
-use magnetar_runtime::packed_weight::TRANSPOSED_STORAGE_LAYOUT;
+use crate::q4_blocks::{
+    BLOCK_VALUES, BlockForm, f16_to_f32, projection_placeholder, read_f16_le, read_i32_le,
+    write_blocks,
+};
+use magnetar_runtime::model::{ModelQuantizationFormat, ModelTensorMetadata};
 use magnetar_runtime::production_model_ingestion::{
     ProductionArtifactPayloadSource, ProductionIngestionError, ProductionPayloadRange,
 };
-use magnetar_runtime::quantization::{Q4_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS};
 use std::collections::BTreeMap;
 
 /// How many 4-bit codes one `i32` packs (`32 / 4`). GPTQ variants using a
@@ -57,95 +63,24 @@ use std::collections::BTreeMap;
 /// `Q4_K`/`Q5_K`-only scope).
 const PACK_FACTOR: u64 = 8;
 
-/// Values in a `Q4_0` block, and its bytes: an `f16` scale and 4-bit codes.
-const BLOCK_VALUES: usize = Q8_0_BLOCK_ELEMENTS as usize;
-const BLOCK_BYTES: usize = Q4_0_BLOCK_BYTES as usize;
-
 /// Eight packed zero-points of 8, stored less one: a symmetric projection's.
 const SYMMETRIC_ZEROS: i32 = 0x7777_7777;
 
-/// Converts one IEEE 754 binary16 ("half float") value to `f32`, exactly.
-/// Verbatim-ported algorithm (not shared -- see `loaders/gguf/src/
-/// dequantize.rs`'s own identical copy and its doc comment explaining why
-/// each externalized crate carries its own copy rather than depending on
-/// `magnetar-runtime`'s `pub(crate)` version).
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exponent = (bits >> 10) & 0x1F;
-    let mantissa = u32::from(bits & 0x3FF);
-    let magnitude_bits = if exponent == 0 {
-        if mantissa == 0 {
-            0
-        } else {
-            let mut mantissa = mantissa;
-            let mut shift = 0u32;
-            while mantissa & 0x400 == 0 {
-                mantissa <<= 1;
-                shift += 1;
-            }
-            mantissa &= 0x3FF;
-            let f32_exponent = 127 - 15 - shift + 1;
-            (f32_exponent << 23) | (mantissa << 13)
-        }
-    } else if exponent == 0x1F {
-        (0xFFu32 << 23) | (mantissa << 13)
-    } else {
-        let f32_exponent = (i32::from(exponent) - 15 + 127) as u32;
-        (f32_exponent << 23) | (mantissa << 13)
-    };
-    f32::from_bits(sign | magnitude_bits)
-}
-
-fn read_i32_le(bytes: &[u8], reason: &str) -> Result<Vec<i32>, ProductionIngestionError> {
-    if !bytes.len().is_multiple_of(4) {
-        return Err(ProductionIngestionError::MalformedMetadata {
-            reason: format!(
-                "{reason}: byte length {} is not a multiple of 4",
-                bytes.len()
-            ),
-        });
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| i32::from_le_bytes(*chunk))
-        .collect())
-}
-
-/// The bits of each `f16`; one that is not finite scales no value.
-fn read_f16_le(bytes: &[u8], reason: &str) -> Result<Vec<u16>, ProductionIngestionError> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err(ProductionIngestionError::MalformedMetadata {
-            reason: format!(
-                "{reason}: byte length {} is not a multiple of 2",
-                bytes.len()
-            ),
-        });
-    }
-    let bits: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| u16::from_le_bytes(*chunk))
-        .collect();
-    if let Some(index) = bits.iter().position(|bits| bits & 0x7C00 == 0x7C00) {
-        return Err(ProductionIngestionError::MalformedMetadata {
-            reason: format!("{reason}[{index}] is not finite"),
-        });
-    }
-    Ok(bits)
-}
-
-/// Whether a projection of these zero-points and groups is one of `Q4_0`
-/// blocks: symmetric, with each block's 32 input channels in one group.
-fn holds_q4_0_blocks(qzeros: &[i32], g_idx: &[i32]) -> bool {
+/// The blocks a projection of these zero-points and groups is one of, if any:
+/// each block's 32 input channels must be in one group.
+fn block_form(qzeros: &[i32], g_idx: &[i32]) -> Option<BlockForm> {
     let (blocks, rest) = g_idx.as_chunks::<BLOCK_VALUES>();
-    rest.is_empty()
+    let whole = rest.is_empty()
         && blocks
             .iter()
-            .all(|block| block.iter().all(|group| *group == block[0]))
-        && qzeros.iter().all(|zeros| *zeros == SYMMETRIC_ZEROS)
+            .all(|block| block.iter().all(|group| *group == block[0]));
+    whole.then(|| {
+        if qzeros.iter().all(|zeros| *zeros == SYMMETRIC_ZEROS) {
+            BlockForm::Q4_0
+        } else {
+            BlockForm::Q4Zp
+        }
+    })
 }
 
 /// The four raw tensors of one projection, checked against each other.
@@ -158,8 +93,7 @@ struct GptqTensors {
     groups: Vec<usize>,
     in_features: usize,
     out_features: usize,
-    /// Whether the projection is one of `Q4_0` blocks.
-    symmetric_blocks: bool,
+    form: Option<BlockForm>,
 }
 
 impl GptqTensors {
@@ -242,7 +176,7 @@ impl GptqTensors {
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            symmetric_blocks: holds_q4_0_blocks(&qzeros, &g_idx),
+            form: block_form(&qzeros, &g_idx),
             qweight,
             qzeros,
             scales,
@@ -250,6 +184,13 @@ impl GptqTensors {
             in_features: in_features as usize,
             out_features: out_features as usize,
         })
+    }
+
+    /// The zero-point of a group and output channel, stored less one.
+    fn zero_point(&self, group: usize, o: usize) -> i32 {
+        let pack = PACK_FACTOR as usize;
+        let zeros = self.qzeros[group * (self.out_features / pack) + o / pack];
+        ((zeros >> (4 * (o % pack))) & 0xF) + 1
     }
 
     /// The values as `F32` bytes, `[in_features, out_features]` row-major.
@@ -264,53 +205,56 @@ impl GptqTensors {
         for (i, &group) in self.groups.iter().enumerate() {
             for o in 0..out_features {
                 let code = (self.qweight[i / pack * out_features + o] >> (4 * (i % pack))) & 0xF;
-                let zeros = self.qzeros[group * (out_features / pack) + o / pack];
-                let zero = (zeros >> (4 * (o % pack))) & 0xF;
                 let scale = f16_to_f32(self.scales[group * out_features + o]);
-                let value = scale * ((code - (zero + 1)) as f32);
+                let value = scale * ((code - self.zero_point(group, o)) as f32);
                 dequantized.extend_from_slice(&value.to_le_bytes());
             }
         }
         dequantized
     }
 
-    /// The projection as `Q4_0` blocks, one row of them an output channel
-    /// (transposed storage): the group's `f16` scale as it is stored, then
-    /// the codes, value `j` in the low half of byte `j` and value `j + 16`
-    /// in its high half. `None` when no block holds it
-    /// ([`holds_q4_0_blocks`]).
+    /// The projection as `Q4_0` blocks (`q4_blocks.rs`), or `None` when no
+    /// such block holds it.
     fn q4_0_blocks(&self) -> Option<Vec<u8>> {
-        /// Output channels whose codes share a cache line.
-        const TILE: usize = 16;
-        if !self.symmetric_blocks {
-            return None;
-        }
-        let out_features = self.out_features;
-        let row_blocks = self.in_features / BLOCK_VALUES;
-        let mut blocks = vec![0; out_features * row_blocks * BLOCK_BYTES];
-        for tile in (0..out_features).step_by(TILE) {
-            for block in 0..row_blocks {
-                let scales = &self.scales[self.groups[block * BLOCK_VALUES] * out_features..];
-                // The block's 32 input channels are four rows of eight codes.
-                let codes = &self.qweight[4 * block * out_features..];
-                for o in tile..(tile + TILE).min(out_features) {
-                    let half = |row: usize| {
-                        let [low, high] =
-                            [row, row + 1].map(|row| codes[row * out_features + o] as u32);
-                        u64::from(low) | u64::from(high) << 32
-                    };
-                    let (low, high) = (half(0), half(2));
-                    let at = (o * row_blocks + block) * BLOCK_BYTES;
-                    let (scale, quants) = blocks[at..at + BLOCK_BYTES].split_at_mut(2);
-                    scale.copy_from_slice(&scales[o].to_le_bytes());
-                    for (j, quant) in quants.iter_mut().enumerate() {
-                        let nibble = |codes: u64| (codes >> (4 * j)) as u8 & 0xF;
-                        *quant = nibble(low) | nibble(high) << 4;
-                    }
-                }
-            }
-        }
-        Some(blocks)
+        (self.form == Some(BlockForm::Q4_0)).then(|| {
+            write_blocks(self.out_features, self.row_blocks(), |o, block| {
+                let (group, codes) = self.block(o, block);
+                (
+                    self.scales[group * self.out_features + o].to_le_bytes(),
+                    codes,
+                )
+            })
+        })
+    }
+
+    /// The projection as `Q4Zp` blocks, or `None` when a block's channels are
+    /// not in one group.
+    fn q4_zp_blocks(&self) -> Option<Vec<u8>> {
+        self.form?;
+        Some(write_blocks(
+            self.out_features,
+            self.row_blocks(),
+            |o, block| {
+                let (group, codes) = self.block(o, block);
+                let [low, high] = self.scales[group * self.out_features + o].to_le_bytes();
+                ([low, high, self.zero_point(group, o) as u8, 0], codes)
+            },
+        ))
+    }
+
+    fn row_blocks(&self) -> usize {
+        self.in_features / BLOCK_VALUES
+    }
+
+    /// The group of one block of output channel `o`, and its codes.
+    fn block(&self, o: usize, block: usize) -> (usize, [u64; 2]) {
+        // The block's 32 input channels are four rows of eight codes.
+        let word =
+            |row: usize| u64::from(self.qweight[(4 * block + row) * self.out_features + o] as u32);
+        (
+            self.groups[block * BLOCK_VALUES],
+            [word(0) | word(1) << 32, word(2) | word(3) << 32],
+        )
     }
 }
 
@@ -335,8 +279,8 @@ pub struct GptqProjection {
     siblings: GptqSiblingRanges,
     in_features: u64,
     out_features: u64,
-    /// Served as `Q4_0` blocks, not dequantized.
-    symmetric_blocks: bool,
+    /// The blocks it is served as; `None` when it is dequantized.
+    form: Option<BlockForm>,
 }
 
 impl GptqProjection {
@@ -376,7 +320,7 @@ fn payload_range(
 /// exactly like a real plain `.weight` tensor would be -- declaring the
 /// projection's real, already Runtime-oriented `[in_features,
 /// out_features]` logical shape, and the form it is served in: transposed
-/// `Q4_0` blocks or `F32`. `source` is read for each projection's zero-points
+/// `Q4_0` or `Q4Zp` blocks, or `F32`. `source` is read for each projection's zero-points
 /// and groups, a small part of its bytes, which decide of it. No declared
 /// digest or meaningful byte offset: the placeholder describes bytes this
 /// ingestor derives, not bytes a real file declares a digest or fixed
@@ -452,7 +396,7 @@ pub fn extract_gptq_projections(
             scales: payload_range(&scales_meta)?,
             g_idx: payload_range(&gidx_meta)?,
         };
-        let symmetric_blocks = holds_q4_0_blocks(
+        let form = block_form(
             &read_i32_le(&source.read_payload(&siblings.qzeros)?, &qzeros_name)?,
             &read_i32_le(&source.read_payload(&siblings.g_idx)?, &gidx_name)?,
         );
@@ -461,7 +405,7 @@ pub fn extract_gptq_projections(
             siblings,
             in_features,
             out_features,
-            symmetric_blocks,
+            form,
         });
 
         tensors.retain(|tensor| {
@@ -470,34 +414,13 @@ pub fn extract_gptq_projections(
                 && tensor.name != scales_name
                 && tensor.name != gidx_name
         });
-        let (storage_dtype, layout, size_bytes, quantization) = if symmetric_blocks {
-            let blocks = in_features / Q8_0_BLOCK_ELEMENTS * out_features;
-            (
-                ModelDType::Q4,
-                Some(TRANSPOSED_STORAGE_LAYOUT.to_string()),
-                blocks * Q4_0_BLOCK_BYTES,
-                None,
-            )
-        } else {
-            (
-                ModelDType::F32,
-                None,
-                in_features * out_features * 4,
-                Some(dequantized_from(ModelQuantizationFormat::Gptq)),
-            )
-        };
-        tensors.push(ModelTensorMetadata {
-            name: format!("{prefix}.weight"),
-            shape: vec![in_features, out_features],
-            storage_dtype,
-            layout,
-            shard: None,
-            offset_bytes: Some(0),
-            size_bytes: Some(size_bytes),
-            quantization,
-            expected_compute_dtype: None,
-            digest: None,
-        });
+        tensors.push(projection_placeholder(
+            format!("{prefix}.weight"),
+            in_features,
+            out_features,
+            form,
+            ModelQuantizationFormat::Gptq,
+        ));
     }
     Ok(projections)
 }
@@ -505,7 +428,7 @@ pub fn extract_gptq_projections(
 /// Wraps an inner payload source: a request for a GPTQ-quantized
 /// projection's canonical identity (e.g. `layers.0.self_attn.q_proj`) is
 /// answered by reading its four raw sibling tensors' real bytes from
-/// `inner` and rewriting them as `Q4_0` blocks or dequantizing them; every
+/// `inner` and rewriting them as blocks or dequantizing them; every
 /// other identity passes through unchanged.
 #[derive(Debug)]
 pub struct GptqPayloadSource<S> {
@@ -555,24 +478,30 @@ impl<S: ProductionArtifactPayloadSource> ProductionArtifactPayloadSource for Gpt
             projection.in_features,
             projection.out_features,
         )?;
-        if !projection.symmetric_blocks {
+        let Some(form) = projection.form else {
             return Ok(tensors.dequantize());
-        }
+        };
         // The inventory already declares the blocks.
-        tensors
-            .q4_0_blocks()
-            .ok_or_else(|| ProductionIngestionError::MalformedMetadata {
-                reason: format!(
-                    "the zero-points or groups of '{}' changed since it was discovered",
-                    range.identity
-                ),
-            })
+        let blocks = match form {
+            _ if tensors.form != Some(form) => None,
+            BlockForm::Q4_0 => tensors.q4_0_blocks(),
+            BlockForm::Q4Zp => tensors.q4_zp_blocks(),
+        };
+        blocks.ok_or_else(|| ProductionIngestionError::MalformedMetadata {
+            reason: format!(
+                "the zero-points or groups of '{}' changed since it was discovered",
+                range.identity
+            ),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::q4_blocks::assert_q4_zp_blocks_hold;
+    use magnetar_runtime::model::ModelDType;
+    use magnetar_runtime::packed_weight::TRANSPOSED_STORAGE_LAYOUT;
 
     fn pack_i32(nibbles: &[i32]) -> i32 {
         let mut value: i32 = 0;
@@ -757,9 +686,9 @@ mod tests {
         }
     }
 
-    /// What no `Q4_0` block holds is dequantized: another zero-point, even
-    /// for one output channel, a group smaller than a block, or channels
-    /// scattered over the groups (`desc_act: true`).
+    /// What no `Q4_0` block holds: another zero-point, even for one output
+    /// channel, a group smaller than a block, or channels scattered over the
+    /// groups (`desc_act: true`).
     #[test]
     fn a_projection_no_q4_0_block_holds_is_not_rewritten() {
         assert!(parse_64(&projection_of_64(7, 32)).q4_0_blocks().is_none());
@@ -770,6 +699,87 @@ mod tests {
         let mut scattered = projection_of_64(8, 32);
         scattered[3] = i32_bytes(&(0..64).map(|i| i % 2).collect::<Vec<_>>());
         assert!(parse_64(&scattered).q4_0_blocks().is_none());
+    }
+
+    fn assert_q4_zp_blocks_hold_the_values(tensors: &GptqTensors) {
+        assert_q4_zp_blocks_hold(
+            tensors.q4_zp_blocks().expect("whole-block groups"),
+            tensors.in_features,
+            tensors.out_features,
+            &tensors.dequantize(),
+        );
+    }
+
+    /// Zero-points that differ by group and output channel, the extremes 1
+    /// and 16 among them, are copied into `Q4Zp` blocks without a rounding.
+    #[test]
+    fn an_asymmetric_projection_is_rewritten_as_q4_zp_blocks_without_a_rounding() {
+        for group_size in [32, 64] {
+            let mut projection = projection_of_64(8, group_size);
+            let zeros: Vec<i32> = (0..projection[1].len() / 4)
+                .map(|word| {
+                    let nibbles: Vec<i32> =
+                        (0..8).map(|k| ((8 * word + k) * 5 % 16) as i32).collect();
+                    pack_i32(&nibbles)
+                })
+                .collect();
+            projection[1] = i32_bytes(&zeros);
+            let tensors = parse_64(&projection);
+            assert_eq!(tensors.form, Some(BlockForm::Q4Zp));
+            assert!(tensors.q4_0_blocks().is_none());
+            let zeros: Vec<i32> = (0..64 / group_size)
+                .flat_map(|group| (0..24).map(move |o| (group, o)))
+                .map(|(group, o)| tensors.zero_point(group, o))
+                .collect();
+            assert!(zeros.contains(&1) && zeros.contains(&16));
+            assert_q4_zp_blocks_hold_the_values(&tensors);
+        }
+    }
+
+    #[test]
+    fn a_projection_of_part_blocks_or_scattered_groups_is_dequantized() {
+        assert_eq!(parse_64(&projection_of_64(7, 16)).form, None);
+        let mut scattered = projection_of_64(7, 32);
+        scattered[3] = i32_bytes(&(0..64).map(|i| i % 2).collect::<Vec<_>>());
+        let tensors = parse_64(&scattered);
+        assert_eq!(tensors.form, None);
+        assert!(tensors.q4_zp_blocks().is_none());
+    }
+
+    /// The inventory entry and payload of an asymmetric projection.
+    #[test]
+    fn an_asymmetric_projection_is_declared_and_served_as_q4_zp_blocks() {
+        let prefix = "model.layers.0.self_attn.q_proj";
+        let suffixes = ["qweight", "qzeros", "scales", "g_idx"];
+        let projection = projection_of_64(6, 32);
+        let expected = parse_64(&projection).q4_zp_blocks().unwrap();
+        let source = Bytes(
+            suffixes
+                .iter()
+                .map(|suffix| format!("{prefix}.{suffix}"))
+                .zip(projection)
+                .collect(),
+        );
+        let mut tensors: Vec<_> = suffixes
+            .iter()
+            .zip([vec![8, 24], vec![2, 3], vec![2, 24], vec![64]])
+            .map(|(suffix, shape)| raw_tensor(&format!("{prefix}.{suffix}"), shape))
+            .collect();
+        let projections = extract_gptq_projections(&mut tensors, &source).unwrap();
+        let [weight] = &tensors[..] else {
+            panic!("one tensor replaces the four: {tensors:?}");
+        };
+        assert_eq!(weight.storage_dtype, ModelDType::Q4Zp);
+        assert_eq!(weight.layout.as_deref(), Some(TRANSPOSED_STORAGE_LAYOUT));
+        assert_eq!(weight.shape, [64, 24]);
+        assert_eq!(weight.size_bytes, Some(2 * 24 * 20));
+        assert_eq!(weight.quantization, None);
+        let range = ProductionPayloadRange {
+            identity: projections[0].canonical_name.clone(),
+            ..payload_range(weight).unwrap()
+        };
+        let source = GptqPayloadSource::new(source, projections);
+        assert_eq!(source.read_payload(&range).unwrap(), expected);
     }
 
     #[test]
@@ -888,7 +898,7 @@ mod tests {
             .find(|tensor| tensor.name == "model.layers.0.self_attn.q_proj.weight")
             .unwrap();
         assert_eq!(placeholder.shape, vec![896, 896]);
-        assert_eq!(placeholder.storage_dtype, ModelDType::F32);
+        assert_eq!(placeholder.storage_dtype, ModelDType::Q4Zp);
     }
 
     /// A `.qweight` tensor with no `.g_idx` sibling is a different
@@ -959,6 +969,15 @@ mod tests {
         let dequantized = f32_values(&tensors.dequantize());
         // `sym: true`, `group_size: 128`: served as blocks of these values.
         assert_blocks_hold_the_values(&tensors, &tensors.q4_0_blocks().unwrap());
+        assert_q4_zp_blocks_hold_the_values(&tensors);
+        // The same real codes and scales, under other zero-points.
+        let qzeros: Vec<u8> = (0..QZEROS.len() as u32 / 4)
+            .flat_map(|word| word.wrapping_mul(0x9E37_79B9).to_le_bytes())
+            .collect();
+        assert_q4_zp_blocks_hold_the_values(
+            &GptqTensors::parse(QWEIGHT, &qzeros, SCALES, G_IDX, IN_FEATURES, OUT_FEATURES)
+                .unwrap(),
+        );
         assert_eq!(dequantized.len(), (IN_FEATURES * OUT_FEATURES) as usize);
 
         // The real unquantized checkpoint stores this weight as `nn.

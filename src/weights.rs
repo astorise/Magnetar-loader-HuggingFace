@@ -565,9 +565,9 @@ pub(crate) fn dequantized_from(format: ModelQuantizationFormat) -> ModelQuantiza
 }
 
 /// Either a plain Safetensors payload source, or one wrapping it to
-/// dequantize (or, for a symmetric GPTQ projection, to rewrite as `Q4_0`
-/// blocks) GPTQ-quantized (`gptq.rs`), AWQ-quantized (`awq.rs`), or
-/// BitsAndBytes-quantized (`bnb.rs`) or block-FP8 (`fp8.rs`) projections on demand -- the one
+/// dequantize GPTQ-quantized (`gptq.rs`), AWQ-quantized (`awq.rs`),
+/// BitsAndBytes-quantized (`bnb.rs`) or block-FP8 (`fp8.rs`) projections on
+/// demand, or to rewrite as blocks the GPTQ and AWQ ones blocks hold -- the one
 /// caller (`discover_and_parse_weights`) picks the variant, so every
 /// other caller (`lib.rs::ingest`) just sees one
 /// [`ProductionArtifactPayloadSource`] regardless of which real bundle
@@ -598,8 +598,7 @@ impl WeightsPayloadSource {
     }
 
     /// Whether `identity` is a quantized projection, whose stored bytes are
-    /// not the ones served: it is dequantized on read, or a symmetric GPTQ
-    /// one rewritten as `Q4_0` blocks.
+    /// not the ones served: it is dequantized or rewritten as blocks on read.
     pub(crate) fn dequantizes(&self, identity: &str) -> bool {
         match self {
             Self::Plain(_) => false,
@@ -656,7 +655,7 @@ impl ProductionArtifactPayloadSource for WeightsPayloadSource {
 
 /// The tensor inventory, shard metadata (empty for the single-file case),
 /// the set of canonical names already in the Runtime's expected
-/// `[in_features, out_features]` orientation (GPTQ- or AWQ-dequantized
+/// `[in_features, out_features]` orientation (GPTQ or AWQ
 /// projections -- `weight_layout.rs`'s transpose must skip these), and a
 /// bounded payload source -- [`discover_and_parse_weights`]'s own return
 /// shape, named so its signature stays readable.

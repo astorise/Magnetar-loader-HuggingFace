@@ -37,6 +37,7 @@ pub mod olala_block_weights;
 pub mod olala_embedding_source;
 pub mod olala_mamba_weights;
 pub mod olala_profile;
+mod q4_blocks;
 mod tokenizer;
 mod weight_layout;
 mod weights;
@@ -179,7 +180,7 @@ impl ProductionModelArtifactIngestor for HuggingFaceIngestor {
         // expects [in_features, out_features] instead -- see
         // `weight_layout.rs`. `token_embedding` (a lookup table) and the
         // 1D normalization vectors are excluded structurally, never
-        // transposed -- as are any GPTQ- or AWQ-dequantized projections
+        // transposed -- as are any GPTQ or AWQ projections
         // (`quantized_projection_names`), already `[in_features,
         // out_features]` by construction (`gptq.rs`/`awq.rs`).
         // A layered decoder's packed per-layer tables and routed experts,
@@ -770,7 +771,7 @@ mod tests {
     /// (`a_symmetric_gptq_projection_is_offered_packed`).
     #[test]
     fn ingests_a_gptq_quantized_bundle_end_to_end() {
-        let (_dir, result) = ingest_a_gptq_bundle(8);
+        let (_dir, result) = ingest_a_gptq_bundle(8, 7);
         let q_proj = gptq_projection_of(&result);
         assert_eq!(
             q_proj.shape,
@@ -814,7 +815,7 @@ mod tests {
     #[test]
     fn a_symmetric_gptq_projection_is_offered_packed() {
         use magnetar_runtime::{model_loading, packed_weight::PackedWeightFormat};
-        let (_dir, result) = ingest_a_gptq_bundle(32);
+        let (_dir, result) = ingest_a_gptq_bundle(32, 7);
         let q_proj = gptq_projection_of(&result);
         assert_eq!(q_proj.shape, vec![32, 32]);
         assert_eq!(q_proj.storage_dtype, ModelDType::Q4);
@@ -863,8 +864,11 @@ mod tests {
     }
 
     /// Ingests a bundle of one GPTQ projection of `width` input and output
-    /// channels, in one group.
-    fn ingest_a_gptq_bundle(width: usize) -> (tempfile::TempDir, ProductionIngestionResult) {
+    /// channels, in one group, of stored zero-point `zero`.
+    fn ingest_a_gptq_bundle(
+        width: usize,
+        zero: i32,
+    ) -> (tempfile::TempDir, ProductionIngestionResult) {
         fn pack_i32(nibbles: &[i32]) -> i32 {
             let mut value: i32 = 0;
             for (index, nibble) in nibbles.iter().enumerate() {
@@ -895,7 +899,7 @@ mod tests {
         .unwrap();
 
         // One GPTQ group covering all input channels, code pattern
-        // [8,9,10,11,12,13,14,15] (zero_code=7, so quant_code-(zero+1) =
+        // [8,9,10,11,12,13,14,15] (with `zero` 7, quant_code-(zero+1) =
         // [0,1,...,7]) repeated identically for every one of the output
         // columns, scale=0.1 -- the same hand-built shape `gptq.rs`'s own
         // unit test already verifies the arithmetic for, exercised here
@@ -904,7 +908,7 @@ mod tests {
         let qweight_bytes: Vec<u8> = std::iter::repeat_n(packed_row, width / 8 * width)
             .flat_map(i32::to_le_bytes)
             .collect();
-        let qzeros_bytes = pack_i32(&[7; 8]).to_le_bytes().repeat(width / 8);
+        let qzeros_bytes = pack_i32(&[zero; 8]).to_le_bytes().repeat(width / 8);
         let scales_bytes: Vec<u8> = std::iter::repeat_n(f16_bits_from_f32(0.1), width)
             .flat_map(u16::to_le_bytes)
             .collect();
@@ -995,121 +999,8 @@ mod tests {
     /// extraction must leave it alone and AWQ extraction must claim it.
     #[test]
     fn ingests_an_awq_quantized_bundle_end_to_end() {
-        const AWQ_REVERSE_ORDER: [i32; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
-        fn pack_i32_awq_order(semantic_codes: &[i32; 8]) -> i32 {
-            let mut value: i32 = 0;
-            for (semantic_col, nibble) in semantic_codes.iter().enumerate() {
-                let position = AWQ_REVERSE_ORDER[semantic_col];
-                value |= (nibble & 0xF) << (4 * position);
-            }
-            value
-        }
-        fn f16_bits_from_f32(value: f32) -> u16 {
-            let bits = value.to_bits();
-            let sign = (bits >> 16) & 0x8000;
-            let exponent = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-            let mantissa = (bits >> 13) & 0x3FF;
-            (sign | ((exponent as u32) << 10) | mantissa) as u16
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut config: serde_json::Value = serde_json::from_slice(&qwen2_config_bytes()).unwrap();
-        config["hidden_size"] = serde_json::json!(8);
-        config["intermediate_size"] = serde_json::json!(8);
-        config["num_attention_heads"] = serde_json::json!(1);
-        config["num_key_value_heads"] = serde_json::json!(1);
-        config["vocab_size"] = serde_json::json!(4);
-        config["tie_word_embeddings"] = serde_json::json!(false);
-        fs::write(
-            dir.path().join("config.json"),
-            serde_json::to_vec(&config).unwrap(),
-        )
-        .unwrap();
-
-        // One AWQ group covering all 8 input channels, out_features=8
-        // (one packed column-block): semantic codes [0,1,...,7], zero=3,
-        // scale=0.1 -- identical for every one of the 8 input-channel
-        // rows, matching `awq.rs`'s own hand-built unit test's shape.
-        let packed_col_block = pack_i32_awq_order(&[0, 1, 2, 3, 4, 5, 6, 7]);
-        let qweight_bytes: Vec<u8> = std::iter::repeat_n(packed_col_block, 8)
-            .flat_map(i32::to_le_bytes)
-            .collect();
-        let qzeros_bytes: Vec<u8> = pack_i32_awq_order(&[3; 8]).to_le_bytes().to_vec();
-        let scales_bytes: Vec<u8> = std::iter::repeat_n(f16_bits_from_f32(0.1), 8)
-            .flat_map(u16::to_le_bytes)
-            .collect();
-
-        let mut header = serde_json::Map::new();
-        let mut data = Vec::new();
-        let mut push = |header: &mut serde_json::Map<String, serde_json::Value>,
-                        name: &str,
-                        dtype: &str,
-                        shape: Vec<u64>,
-                        bytes: &[u8]| {
-            let start = data.len() as u64;
-            data.extend_from_slice(bytes);
-            let end = data.len() as u64;
-            header.insert(
-                name.to_string(),
-                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
-            );
-        };
-        push(
-            &mut header,
-            "model.embed_tokens.weight",
-            "F32",
-            vec![4, 8],
-            &[0u8; 4 * 8 * 4],
-        );
-        push(
-            &mut header,
-            "model.norm.weight",
-            "F32",
-            vec![8],
-            &1.0f32.to_le_bytes().repeat(8),
-        );
-        push(
-            &mut header,
-            "model.layers.0.self_attn.q_proj.qweight",
-            "I32",
-            vec![8, 1],
-            &qweight_bytes,
-        );
-        push(
-            &mut header,
-            "model.layers.0.self_attn.q_proj.qzeros",
-            "I32",
-            vec![1, 1],
-            &qzeros_bytes,
-        );
-        push(
-            &mut header,
-            "model.layers.0.self_attn.q_proj.scales",
-            "F16",
-            vec![1, 8],
-            &scales_bytes,
-        );
-        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
-        let mut file = fs::File::create(dir.path().join("model.safetensors")).unwrap();
-        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
-            .unwrap();
-        file.write_all(&header_bytes).unwrap();
-        file.write_all(&data).unwrap();
-
-        let source = ProductionModelSource::authorized_local_bundle(
-            ModelArtifactSource::LocalPath(dir.path().to_path_buf()),
-            dir.path().to_path_buf(),
-        );
-        let result = HuggingFaceIngestor::new()
-            .ingest(&source)
-            .expect("an AWQ-quantized bundle ingests");
-
-        let q_proj = result
-            .manifest
-            .tensors
-            .iter()
-            .find(|tensor| tensor.name == "layers.0.self_attn.q_proj")
-            .expect("the AWQ projection is present under its canonical name");
+        let (_dir, result) = ingest_an_awq_bundle(8);
+        let q_proj = awq_projection_of(&result);
         assert_eq!(
             q_proj.shape,
             vec![8, 8],
@@ -1121,22 +1012,8 @@ mod tests {
             q_proj.quantization,
             Some(weights::dequantized_from(ModelQuantizationFormat::Awq))
         );
-        assert!(
-            !result
-                .manifest
-                .tensors
-                .iter()
-                .any(|tensor| tensor.name.contains("qweight") || tensor.name.contains("qzeros")),
-            "the three raw AWQ siblings must not leak into the final manifest"
-        );
 
-        let range = magnetar_runtime::production_model_ingestion::ProductionPayloadRange {
-            identity: q_proj.name.clone(),
-            offset: q_proj.offset_bytes.unwrap(),
-            length: q_proj.size_bytes.unwrap(),
-            digest: None,
-        };
-        let bytes = result.payload_source.read_payload(&range).unwrap();
+        let bytes = read_whole(&result, q_proj);
         let values: Vec<f32> = bytes
             .as_chunks::<4>()
             .0
@@ -1157,6 +1034,181 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Model Loading offers an AWQ projection of whole-block groups to the
+    /// Provider as `Q4Zp` blocks, and reads the same values from it when the
+    /// Provider declines them.
+    #[test]
+    fn an_awq_projection_of_whole_blocks_is_offered_packed() {
+        let (_dir, result) = ingest_an_awq_bundle(32);
+        assert_offered_as_q4_zp(awq_projection_of(&result), &result, |_, o| {
+            0.1 * ((o % 8) as f32 - 3.0)
+        });
+    }
+
+    #[test]
+    fn an_asymmetric_gptq_projection_is_offered_packed() {
+        let (_dir, result) = ingest_a_gptq_bundle(32, 5);
+        assert_offered_as_q4_zp(gptq_projection_of(&result), &result, |i, _| {
+            0.1 * ((i % 8) as f32 + 2.0)
+        });
+    }
+
+    fn assert_offered_as_q4_zp(
+        projection: &ModelTensorMetadata,
+        result: &ProductionIngestionResult,
+        expected: impl Fn(usize, usize) -> f32,
+    ) {
+        use magnetar_runtime::{model_loading, packed_weight::PackedWeightFormat};
+        assert_eq!(projection.shape, vec![32, 32]);
+        assert_eq!(projection.storage_dtype, ModelDType::Q4Zp);
+        assert_eq!(projection.quantization, None, "nothing was dequantized");
+        let bytes = read_whole(result, projection);
+        let packed = model_loading::packed_weight_from_raw_bytes(projection, &bytes)
+            .expect("the blocks fit the declared shape")
+            .expect("a matrix of whole blocks is offered packed");
+        assert_eq!(packed.format(), PackedWeightFormat::Q4Zp);
+        assert!(packed.transposed());
+        let values = model_loading::tensor_from_raw_bytes(projection, &bytes).unwrap();
+        assert_eq!(values.shape, [32, 32]);
+        for i in 0..32usize {
+            for o in 0..32usize {
+                let (actual, expected) = (values.data[i * 32 + o], expected(i, o));
+                assert!(
+                    (actual - expected).abs() < 1e-3,
+                    "value[{i}][{o}]: got {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    fn awq_projection_of(result: &ProductionIngestionResult) -> &ModelTensorMetadata {
+        let tensors = &result.manifest.tensors;
+        assert!(
+            !tensors
+                .iter()
+                .any(|tensor| tensor.name.contains("qweight") || tensor.name.contains("qzeros")),
+            "the three raw AWQ siblings must not leak into the final manifest"
+        );
+        tensors
+            .iter()
+            .find(|tensor| tensor.name == "layers.0.self_attn.q_proj")
+            .expect("the AWQ projection is present under its canonical name")
+    }
+
+    /// Ingests a bundle of one AWQ projection of `width` input and output
+    /// channels, in one group.
+    fn ingest_an_awq_bundle(width: usize) -> (tempfile::TempDir, ProductionIngestionResult) {
+        const AWQ_REVERSE_ORDER: [i32; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
+        fn pack_i32_awq_order(semantic_codes: &[i32; 8]) -> i32 {
+            let mut value: i32 = 0;
+            for (semantic_col, nibble) in semantic_codes.iter().enumerate() {
+                let position = AWQ_REVERSE_ORDER[semantic_col];
+                value |= (nibble & 0xF) << (4 * position);
+            }
+            value
+        }
+        fn f16_bits_from_f32(value: f32) -> u16 {
+            let bits = value.to_bits();
+            let sign = (bits >> 16) & 0x8000;
+            let exponent = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            let mantissa = (bits >> 13) & 0x3FF;
+            (sign | ((exponent as u32) << 10) | mantissa) as u16
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: serde_json::Value = serde_json::from_slice(&qwen2_config_bytes()).unwrap();
+        config["hidden_size"] = serde_json::json!(width);
+        config["intermediate_size"] = serde_json::json!(width);
+        config["num_attention_heads"] = serde_json::json!(1);
+        config["num_key_value_heads"] = serde_json::json!(1);
+        config["vocab_size"] = serde_json::json!(4);
+        config["tie_word_embeddings"] = serde_json::json!(false);
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+
+        // One AWQ group covering all input channels: semantic codes
+        // [0,1,...,7] in every packed column-block, zero=3, scale=0.1 --
+        // identical for every input-channel row, matching `awq.rs`'s own hand-built unit test's shape.
+        let packed_col_block = pack_i32_awq_order(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        let qweight_bytes: Vec<u8> = std::iter::repeat_n(packed_col_block, width * width / 8)
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let qzeros_bytes = pack_i32_awq_order(&[3; 8]).to_le_bytes().repeat(width / 8);
+        let scales_bytes: Vec<u8> = std::iter::repeat_n(f16_bits_from_f32(0.1), width)
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        let mut push = |header: &mut serde_json::Map<String, serde_json::Value>,
+                        name: &str,
+                        dtype: &str,
+                        shape: Vec<usize>,
+                        bytes: &[u8]| {
+            let start = data.len() as u64;
+            data.extend_from_slice(bytes);
+            let end = data.len() as u64;
+            header.insert(
+                name.to_string(),
+                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
+            );
+        };
+        push(
+            &mut header,
+            "model.embed_tokens.weight",
+            "F32",
+            vec![4, width],
+            &vec![0u8; 4 * width * 4],
+        );
+        push(
+            &mut header,
+            "model.norm.weight",
+            "F32",
+            vec![width],
+            &1.0f32.to_le_bytes().repeat(width),
+        );
+        push(
+            &mut header,
+            "model.layers.0.self_attn.q_proj.qweight",
+            "I32",
+            vec![width, width / 8],
+            &qweight_bytes,
+        );
+        push(
+            &mut header,
+            "model.layers.0.self_attn.q_proj.qzeros",
+            "I32",
+            vec![1, width / 8],
+            &qzeros_bytes,
+        );
+        push(
+            &mut header,
+            "model.layers.0.self_attn.q_proj.scales",
+            "F16",
+            vec![1, width],
+            &scales_bytes,
+        );
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut file = fs::File::create(dir.path().join("model.safetensors")).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header_bytes).unwrap();
+        file.write_all(&data).unwrap();
+
+        let source = ProductionModelSource::authorized_local_bundle(
+            ModelArtifactSource::LocalPath(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+        );
+        let result = HuggingFaceIngestor::new()
+            .ingest(&source)
+            .expect("an AWQ-quantized bundle ingests");
+
+        (dir, result)
     }
 
     /// End-to-end proof that a BitsAndBytes-quantized bundle ingests

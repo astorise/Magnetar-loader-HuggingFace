@@ -75,11 +75,14 @@ tiny synthetic Llama and DeepSeek fixtures match Transformers logits after
 F32 dequantization. Dynamic activation quantization, a released Kimi
 checkpoint and hardware FP8 execution remain unqualified.
 
-`src/gptq.rs` serves a symmetric 4-bit GPTQ projection (`sym: true`,
-`desc_act: false`, a `group_size` that is a multiple of 32) as `Q4_0`
-blocks, which hold the same values to the bit in 4.5 bits each. Any other
-GPTQ projection, and AWQ and BitsAndBytes ones (`src/awq.rs`, `src/bnb.rs`),
-is dequantized to F32 on read.
+`src/gptq.rs` and `src/awq.rs` keep a 4-bit projection packed when each
+group covers whole blocks of 32 input channels (a `group_size` that is a
+multiple of 32 and, for GPTQ, `desc_act: false`). A symmetric GPTQ projection
+(`sym: true`) is served as `Q4_0` blocks, 4.5 bits a value; an AWQ or
+asymmetric GPTQ one as `Q4Zp` blocks, which also hold each group's
+zero-point, 5 bits a value. Both hold the same values to the bit. Any other
+GPTQ or AWQ projection, and BitsAndBytes ones (`src/bnb.rs`), is dequantized
+to F32 on read.
 
 Parsing/normalizing a bundle never grants trust: the `ModelManifest` this
 crate produces still goes through `magnetar-runtime`'s own
