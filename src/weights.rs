@@ -794,12 +794,13 @@ pub fn discover_and_parse_weights_with_fp8(
     source: &ProductionModelSource,
     fp8_spec: Option<crate::fp8::CheckpointBlockSpecV1>,
 ) -> Result<DiscoveredWeights, ProductionIngestionError> {
-    discover_and_parse_weights_for_model(source, fp8_spec, None)
+    discover_and_parse_weights_for_model(source, fp8_spec, Default::default(), None)
 }
 
 pub(crate) fn discover_and_parse_weights_for_model(
     source: &ProductionModelSource,
     fp8_spec: Option<crate::fp8::CheckpointBlockSpecV1>,
+    gptq_zero_points: crate::gptq::ZeroPoints,
     model: Option<(&str, u32)>,
 ) -> Result<DiscoveredWeights, ProductionIngestionError> {
     let RawSafetensors {
@@ -847,7 +848,8 @@ pub(crate) fn discover_and_parse_weights_for_model(
     // does not recognize those raw suffixes and would reject them). AWQ
     // detection runs second, over whatever `.qweight` tensors GPTQ left
     // untouched (no `.g_idx` sibling -- GPTQ's own disambiguating signal).
-    let gptq_projections = crate::gptq::extract_gptq_projections(&mut tensors, &payload_source)?;
+    let gptq_projections =
+        crate::gptq::extract_gptq_projections(&mut tensors, &payload_source, gptq_zero_points)?;
     let awq_projections = crate::awq::extract_awq_projections(&mut tensors)?;
     // BitsAndBytes detection is independent of GPTQ/AWQ (a real
     // `<prefix>.weight` tensor with a `<prefix>.weight.absmax` sibling --
@@ -1635,11 +1637,24 @@ mod tests {
             directory.path().to_path_buf(),
         );
         assert!(discover_and_parse_weights_with_fp8(&source, None).is_err());
-        let (tensors, _, _, _) =
-            discover_and_parse_weights_for_model(&source, None, Some(("kimi_k2", 1))).unwrap();
+        let (tensors, _, _, _) = discover_and_parse_weights_for_model(
+            &source,
+            None,
+            Default::default(),
+            Some(("kimi_k2", 1)),
+        )
+        .unwrap();
         assert_eq!(tensors.len(), 1);
         assert_eq!(tensors[0].name, "layers.0.mlp.up_proj");
-        assert!(discover_and_parse_weights_for_model(&source, None, Some(("kimi_k2", 0))).is_err());
+        assert!(
+            discover_and_parse_weights_for_model(
+                &source,
+                None,
+                Default::default(),
+                Some(("kimi_k2", 0))
+            )
+            .is_err()
+        );
     }
 
     #[test]

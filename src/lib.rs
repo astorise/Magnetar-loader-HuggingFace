@@ -151,6 +151,7 @@ impl ProductionModelArtifactIngestor for HuggingFaceIngestor {
             weights::discover_and_parse_weights_for_model(
                 source,
                 normalized_config.fp8,
+                normalized_config.gptq_zero_points,
                 Some((
                     &normalized_config.metadata.model_type,
                     normalized_config.architecture_config.num_hidden_layers,

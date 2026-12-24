@@ -82,7 +82,8 @@ multiple of 32 and, for GPTQ, `desc_act: false`). A symmetric GPTQ projection
 asymmetric GPTQ one as `Q4Zp` blocks, which also hold each group's
 zero-point, 5 bits a value. Both hold the same values to the bit. Any other
 GPTQ or AWQ projection, and BitsAndBytes ones (`src/bnb.rs`), is dequantized
-to F32 on read.
+to F32 on read. GPTQ zero-points are read as the configuration's
+`checkpoint_format` stores them (`gptq` or `gptq_v2`).
 
 Parsing/normalizing a bundle never grants trust: the `ModelManifest` this
 crate produces still goes through `magnetar-runtime`'s own

@@ -19,8 +19,7 @@
 //!   value, which Providers compute from directly.
 //! - **`Q4Zp` blocks**, when groups cover whole blocks the same way but the
 //!   zero-points are not all 8: `scale * (code - zero)`, the block also
-//!   holding the group's zero-point (the stored one plus one, 1 to 16), in 5
-//!   bits a value.
+//!   holding the group's zero-point, in 5 bits a value.
 //! - **`F32`**, dequantized, for any other projection (`desc_act: true` with
 //!   its scattered groups, a group that covers part of a block): no block
 //!   holds it.
@@ -33,6 +32,9 @@
 //! from `weight_layout.rs`'s `nn.Linear`-storage-convention transpose
 //! (`swap_declared_projection_shapes`/`TransposingPayloadSource`), not
 //! routed through it a second time.
+//!
+//! A checkpoint stores its zero-points in one of two ways ([`ZeroPoints`]),
+//! which only its configuration tells apart.
 //!
 //! Verified against real bytes downloaded from the public
 //! `Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4` checkpoint (`self_attn.v_proj`,
@@ -63,19 +65,62 @@ use std::collections::BTreeMap;
 /// `Q4_K`/`Q5_K`-only scope).
 const PACK_FACTOR: u64 = 8;
 
-/// Eight packed zero-points of 8, stored less one: a symmetric projection's.
-const SYMMETRIC_ZEROS: i32 = 0x7777_7777;
+/// How a checkpoint stores its zero-points, the `checkpoint_format` of its
+/// `quantization_config`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZeroPoints {
+    /// `gptq`, and any checkpoint that names no format: less one, in four
+    /// bits, so that 15 stands for 0. A 4-bit quantizer never writes 16.
+    #[default]
+    LessOne,
+    /// `gptq_v2`: as they are.
+    Plain,
+}
+
+impl ZeroPoints {
+    /// The convention `quantization_config` declares.
+    pub(crate) fn declared(
+        quantization_config: Option<&serde_json::Value>,
+    ) -> Result<Self, ProductionIngestionError> {
+        let field = |name: &str| quantization_config?.get(name)?.as_str();
+        match (field("quant_method"), field("checkpoint_format")) {
+            (Some("gptq"), Some("gptq_v2")) => Ok(Self::Plain),
+            (Some("gptq"), Some(format)) if format != "gptq" => {
+                Err(ProductionIngestionError::UnsupportedFormat {
+                    reason: format!("GPTQ checkpoint format '{format}' is not supported"),
+                })
+            }
+            _ => Ok(Self::LessOne),
+        }
+    }
+
+    fn value(self, stored: i32) -> i32 {
+        match self {
+            Self::LessOne => (stored + 1) & 0xF,
+            Self::Plain => stored,
+        }
+    }
+
+    /// Eight packed zero-points of 8: a symmetric projection's.
+    fn symmetric(self) -> i32 {
+        match self {
+            Self::LessOne => 0x7777_7777,
+            Self::Plain => 0x8888_8888_u32 as i32,
+        }
+    }
+}
 
 /// The blocks a projection of these zero-points and groups is one of, if any:
 /// each block's 32 input channels must be in one group.
-fn block_form(qzeros: &[i32], g_idx: &[i32]) -> Option<BlockForm> {
+fn block_form(zero_points: ZeroPoints, qzeros: &[i32], g_idx: &[i32]) -> Option<BlockForm> {
     let (blocks, rest) = g_idx.as_chunks::<BLOCK_VALUES>();
     let whole = rest.is_empty()
         && blocks
             .iter()
             .all(|block| block.iter().all(|group| *group == block[0]));
     whole.then(|| {
-        if qzeros.iter().all(|zeros| *zeros == SYMMETRIC_ZEROS) {
+        let symmetric = zero_points.symmetric();
+        if qzeros.iter().all(|zeros| *zeros == symmetric) {
             BlockForm::Q4_0
         } else {
             BlockForm::Q4Zp
@@ -93,11 +138,13 @@ struct GptqTensors {
     groups: Vec<usize>,
     in_features: usize,
     out_features: usize,
+    zero_points: ZeroPoints,
     form: Option<BlockForm>,
 }
 
 impl GptqTensors {
     fn parse(
+        zero_points: ZeroPoints,
         qweight: &[u8],
         qzeros: &[u8],
         scales: &[u8],
@@ -176,7 +223,8 @@ impl GptqTensors {
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            form: block_form(&qzeros, &g_idx),
+            form: block_form(zero_points, &qzeros, &g_idx),
+            zero_points,
             qweight,
             qzeros,
             scales,
@@ -186,11 +234,11 @@ impl GptqTensors {
         })
     }
 
-    /// The zero-point of a group and output channel, stored less one.
+    /// The zero-point of a group and output channel.
     fn zero_point(&self, group: usize, o: usize) -> i32 {
         let pack = PACK_FACTOR as usize;
         let zeros = self.qzeros[group * (self.out_features / pack) + o / pack];
-        ((zeros >> (4 * (o % pack))) & 0xF) + 1
+        self.zero_points.value((zeros >> (4 * (o % pack))) & 0xF)
     }
 
     /// The values as `F32` bytes, `[in_features, out_features]` row-major.
@@ -279,6 +327,7 @@ pub struct GptqProjection {
     siblings: GptqSiblingRanges,
     in_features: u64,
     out_features: u64,
+    zero_points: ZeroPoints,
     /// The blocks it is served as; `None` when it is dequantized.
     form: Option<BlockForm>,
 }
@@ -333,6 +382,7 @@ fn payload_range(
 pub fn extract_gptq_projections(
     tensors: &mut Vec<ModelTensorMetadata>,
     source: &dyn ProductionArtifactPayloadSource,
+    zero_points: ZeroPoints,
 ) -> Result<Vec<GptqProjection>, ProductionIngestionError> {
     let qweight_names: Vec<String> = tensors
         .iter()
@@ -397,6 +447,7 @@ pub fn extract_gptq_projections(
             g_idx: payload_range(&gidx_meta)?,
         };
         let form = block_form(
+            zero_points,
             &read_i32_le(&source.read_payload(&siblings.qzeros)?, &qzeros_name)?,
             &read_i32_le(&source.read_payload(&siblings.g_idx)?, &gidx_name)?,
         );
@@ -405,6 +456,7 @@ pub fn extract_gptq_projections(
             siblings,
             in_features,
             out_features,
+            zero_points,
             form,
         });
 
@@ -471,6 +523,7 @@ impl<S: ProductionArtifactPayloadSource> ProductionArtifactPayloadSource for Gpt
         let scales = self.inner.read_payload(&projection.siblings.scales)?;
         let g_idx = self.inner.read_payload(&projection.siblings.g_idx)?;
         let tensors = GptqTensors::parse(
+            projection.zero_points,
             &qweight,
             &qzeros,
             &scales,
@@ -502,6 +555,8 @@ mod tests {
     use crate::q4_blocks::assert_q4_zp_blocks_hold;
     use magnetar_runtime::model::ModelDType;
     use magnetar_runtime::packed_weight::TRANSPOSED_STORAGE_LAYOUT;
+
+    const LESS_ONE: ZeroPoints = ZeroPoints::LessOne;
 
     fn pack_i32(nibbles: &[i32]) -> i32 {
         let mut value: i32 = 0;
@@ -592,7 +647,7 @@ mod tests {
         let g_idx = i32_bytes(&(0..16).map(|i| i / 8).collect::<Vec<i32>>());
 
         let values = f32_values(
-            &GptqTensors::parse(&qweight, &qzeros, &scales, &g_idx, 16, 8)
+            &GptqTensors::parse(LESS_ONE, &qweight, &qzeros, &scales, &g_idx, 16, 8)
                 .expect("well-formed GPTQ tensors")
                 .dequantize(),
         );
@@ -630,7 +685,7 @@ mod tests {
         // signal this crate uses to reject anything other than real 4-bit
         // packing.
         assert!(matches!(
-            GptqTensors::parse(&[], &[], &[], &[], 12, 8),
+            GptqTensors::parse(LESS_ONE, &[], &[], &[], &[], 12, 8),
             Err(ProductionIngestionError::UnsupportedFormat { .. })
         ));
     }
@@ -654,7 +709,7 @@ mod tests {
     }
 
     fn parse_64([qweight, qzeros, scales, g_idx]: &[Vec<u8>; 4]) -> GptqTensors {
-        GptqTensors::parse(qweight, qzeros, scales, g_idx, 64, 24).unwrap()
+        GptqTensors::parse(LESS_ONE, qweight, qzeros, scales, g_idx, 64, 24).unwrap()
     }
 
     /// `blocks`, one row an output channel, holds the very values `tensors`
@@ -710,8 +765,8 @@ mod tests {
         );
     }
 
-    /// Zero-points that differ by group and output channel, the extremes 1
-    /// and 16 among them, are copied into `Q4Zp` blocks without a rounding.
+    /// Zero-points that differ by group and output channel, the extremes 0
+    /// and 15 among them, are copied into `Q4Zp` blocks without a rounding.
     #[test]
     fn an_asymmetric_projection_is_rewritten_as_q4_zp_blocks_without_a_rounding() {
         for group_size in [32, 64] {
@@ -731,9 +786,64 @@ mod tests {
                 .flat_map(|group| (0..24).map(move |o| (group, o)))
                 .map(|(group, o)| tensors.zero_point(group, o))
                 .collect();
-            assert!(zeros.contains(&1) && zeros.contains(&16));
+            assert_eq!(zeros.iter().min(), Some(&0));
+            assert_eq!(zeros.iter().max(), Some(&15));
             assert_q4_zp_blocks_hold_the_values(&tensors);
         }
+    }
+
+    /// A `gptq_v2` checkpoint stores the zero-points themselves: the same
+    /// projection, written both ways, is served as the same blocks.
+    #[test]
+    fn both_checkpoint_formats_give_the_same_projection() {
+        for zero in [8, 3, 0] {
+            let less_one = projection_of_64(zero, 32);
+            let mut plain = less_one.clone();
+            plain[1] = i32_bytes(&vec![pack_i32(&[zero; 8]); plain[1].len() / 4]);
+            let [qweight, qzeros, scales, g_idx] = &plain;
+            let plain =
+                GptqTensors::parse(ZeroPoints::Plain, qweight, qzeros, scales, g_idx, 64, 24)
+                    .unwrap();
+            let less_one = parse_64(&less_one);
+            assert_eq!(less_one.zero_point(0, 0), zero);
+            assert_eq!(plain.form, less_one.form);
+            assert_eq!(plain.q4_0_blocks(), less_one.q4_0_blocks());
+            assert_eq!(plain.q4_zp_blocks(), less_one.q4_zp_blocks());
+            assert_eq!(plain.dequantize(), less_one.dequantize());
+        }
+    }
+
+    #[test]
+    fn the_checkpoint_format_is_read_from_the_quantization_config() {
+        let declared = |config| ZeroPoints::declared(Some(&config)).ok();
+        for (config, expected) in [
+            (serde_json::json!({"quant_method": "gptq"}), LESS_ONE),
+            (
+                serde_json::json!({"quant_method": "gptq", "checkpoint_format": null}),
+                LESS_ONE,
+            ),
+            (
+                serde_json::json!({"quant_method": "gptq", "checkpoint_format": "gptq"}),
+                LESS_ONE,
+            ),
+            (
+                serde_json::json!({"quant_method": "gptq", "checkpoint_format": "gptq_v2"}),
+                ZeroPoints::Plain,
+            ),
+            // Another method's formats are not this module's to read.
+            (
+                serde_json::json!({"quant_method": "awq", "checkpoint_format": "gemm"}),
+                LESS_ONE,
+            ),
+        ] {
+            assert_eq!(declared(config.clone()), Some(expected), "{config}");
+        }
+        assert_eq!(ZeroPoints::declared(None).ok(), Some(LESS_ONE));
+        let error = ZeroPoints::declared(Some(
+            &serde_json::json!({"quant_method": "gptq", "checkpoint_format": "marlin"}),
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("'marlin'"), "{error}");
     }
 
     #[test]
@@ -765,7 +875,7 @@ mod tests {
             .zip([vec![8, 24], vec![2, 3], vec![2, 24], vec![64]])
             .map(|(suffix, shape)| raw_tensor(&format!("{prefix}.{suffix}"), shape))
             .collect();
-        let projections = extract_gptq_projections(&mut tensors, &source).unwrap();
+        let projections = extract_gptq_projections(&mut tensors, &source, LESS_ONE).unwrap();
         let [weight] = &tensors[..] else {
             panic!("one tensor replaces the four: {tensors:?}");
         };
@@ -789,7 +899,7 @@ mod tests {
             projection[2][4..6].copy_from_slice(&scale.to_le_bytes());
             let [qweight, qzeros, scales, g_idx] = &projection;
             let Err(ProductionIngestionError::MalformedMetadata { reason }) =
-                GptqTensors::parse(qweight, qzeros, scales, g_idx, 64, 24)
+                GptqTensors::parse(LESS_ONE, qweight, qzeros, scales, g_idx, 64, 24)
             else {
                 panic!("a scale of {scale:#x} must be refused");
             };
@@ -835,7 +945,7 @@ mod tests {
             .map(|(suffix, shape)| raw_tensor(&format!("{prefix}.{suffix}"), shape))
             .collect();
         let discovered = bytes(projection_of_64(8, 32));
-        let projections = extract_gptq_projections(&mut tensors, &discovered).unwrap();
+        let projections = extract_gptq_projections(&mut tensors, &discovered, LESS_ONE).unwrap();
         let [weight] = &tensors[..] else {
             panic!("one tensor replaces the four: {tensors:?}");
         };
@@ -877,7 +987,7 @@ mod tests {
             ),
         ]));
         let projections =
-            extract_gptq_projections(&mut tensors, &source).expect("extraction succeeds");
+            extract_gptq_projections(&mut tensors, &source, LESS_ONE).expect("extraction succeeds");
         assert_eq!(projections.len(), 1);
         assert_eq!(projections[0].canonical_name, "layers.0.self_attn.q_proj");
         assert_eq!(projections[0].in_features, 896);
@@ -914,7 +1024,7 @@ mod tests {
             raw_tensor("model.layers.0.self_attn.q_proj.qzeros", vec![7, 16]),
             raw_tensor("model.layers.0.self_attn.q_proj.scales", vec![7, 128]),
         ];
-        let projections = extract_gptq_projections(&mut tensors, &Bytes(BTreeMap::new()))
+        let projections = extract_gptq_projections(&mut tensors, &Bytes(BTreeMap::new()), LESS_ONE)
             .expect("no error, just a skip");
         assert!(projections.is_empty());
         assert_eq!(
@@ -964,8 +1074,16 @@ mod tests {
         const IN_FEATURES: u64 = 896;
         const OUT_FEATURES: u64 = 128;
 
-        let tensors = GptqTensors::parse(QWEIGHT, QZEROS, SCALES, G_IDX, IN_FEATURES, OUT_FEATURES)
-            .expect("the real checkpoint's own GPTQ tensors");
+        let tensors = GptqTensors::parse(
+            LESS_ONE,
+            QWEIGHT,
+            QZEROS,
+            SCALES,
+            G_IDX,
+            IN_FEATURES,
+            OUT_FEATURES,
+        )
+        .expect("the real checkpoint's own GPTQ tensors");
         let dequantized = f32_values(&tensors.dequantize());
         // `sym: true`, `group_size: 128`: served as blocks of these values.
         assert_blocks_hold_the_values(&tensors, &tensors.q4_0_blocks().unwrap());
@@ -975,8 +1093,16 @@ mod tests {
             .flat_map(|word| word.wrapping_mul(0x9E37_79B9).to_le_bytes())
             .collect();
         assert_q4_zp_blocks_hold_the_values(
-            &GptqTensors::parse(QWEIGHT, &qzeros, SCALES, G_IDX, IN_FEATURES, OUT_FEATURES)
-                .unwrap(),
+            &GptqTensors::parse(
+                LESS_ONE,
+                QWEIGHT,
+                &qzeros,
+                SCALES,
+                G_IDX,
+                IN_FEATURES,
+                OUT_FEATURES,
+            )
+            .unwrap(),
         );
         assert_eq!(dequantized.len(), (IN_FEATURES * OUT_FEATURES) as usize);
 

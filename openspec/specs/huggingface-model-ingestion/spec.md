@@ -8,8 +8,10 @@ TBD - created by archiving change support-gptq-quantized-huggingface-ingestion. 
 The Hugging Face ingestor SHALL serve a 4-bit GPTQ-quantized projection (a raw tensor quadruple sharing one module prefix: `<prefix>.qweight`, `<prefix>.qzeros`, `<prefix>.scales`, `<prefix>.g_idx`) as one tensor of its already Runtime-oriented `[in_features, out_features]` logical shape, never as the four raw tensors, and SHALL keep it out of this ingestor's own `nn.Linear`-storage-convention transpose. The tensor SHALL be one of:
 
 - `Q4_0` blocks along the input dimension, declared with transposed storage, when the blocks hold the projection exactly: every zero-point is 8, and each 32 consecutive input channels are in one group. The codes and the `f16` scales SHALL be copied without a rounding, so that the blocks dequantize to the same `F32` values to the bit.
-- `Q4Zp` blocks, laid out and declared the same way, when each 32 consecutive input channels are in one group and not every zero-point is 8. Each block SHALL also hold its group's zero-point (the stored one plus one, 1 to 16), and SHALL dequantize to the same `F32` values to the bit.
+- `Q4Zp` blocks, laid out and declared the same way, when each 32 consecutive input channels are in one group and not every zero-point is 8. Each block SHALL also hold its group's zero-point, and SHALL dequantize to the same `F32` values to the bit.
 - `F32`, dequantized, otherwise, whose quantization metadata names GPTQ as what was dequantized.
+
+The ingestor SHALL read the zero-points as the bundle's `quantization_config.checkpoint_format` stores them: less one, in four bits, so that a stored 15 is 0, for `gptq` or when no format is named; as they are for `gptq_v2`. Any other format named by a `gptq` bundle SHALL be rejected with an error that names it.
 
 A bit width other than 4, a scale that is not finite, and a projection whose bytes no longer match the form it was declared in SHALL be rejected with a structured error.
 
@@ -24,6 +26,11 @@ A bit width other than 4, a scale that is not finite, and a projection whose byt
 - **GIVEN** a projection quantized with `sym: false`, `desc_act: false` and a `group_size` that is a multiple of 32
 - **WHEN** its bundle is ingested
 - **THEN** the returned tensor declares `Q4Zp` storage and the transposed layout, with no quantization metadata, its payload is `in_features / 32` blocks of 20 bytes for each output channel, and Model Loading offers it to the Provider as a packed `Q4Zp` weight
+
+#### Scenario: Both checkpoint formats give the same projection
+
+- **WHEN** the same projection is written as `gptq`, its zero-points stored less one, and as `gptq_v2`, its zero-points stored as they are
+- **THEN** both bundles give the same tensor, to the bit
 
 #### Scenario: A GPTQ projection no block holds is dequantized
 
